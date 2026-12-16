@@ -1,3 +1,4 @@
+import { useWorkforceRevision } from '../../api/workforce-refresh';
 import React, { useState, useEffect, useCallback } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { apiRequest } from '../../api/client';
@@ -46,6 +47,7 @@ interface CalendarResponse {
 
 export const CalendarView: React.FC = () => {
   const { user } = useAuth();
+  const workforceRevision=useWorkforceRevision();
   const [currentMonthStr, setCurrentMonthStr] = useState<string>(()=>new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Dhaka',year:'numeric',month:'2-digit'}).format(new Date()));
   const [targetUserId, setTargetUserId] = useState<string>('');
   const [employeesList, setEmployeesList] = useState<Array<{ id: string; name: string; employee_id: string }>>([]);
@@ -64,7 +66,7 @@ export const CalendarView: React.FC = () => {
         })
         .catch(console.error);
     }
-  }, [isAdminOrManager]);
+  }, [isAdminOrManager,workforceRevision]);
 
   const fetchCalendar = useCallback(async () => {
     setLoading(true);
@@ -84,7 +86,7 @@ export const CalendarView: React.FC = () => {
 
   useEffect(() => {
     fetchCalendar();
-  }, [fetchCalendar]);
+  }, [fetchCalendar,workforceRevision]);
 
   const handlePrevMonth = () => {
     const [y, m] = currentMonthStr.split('-').map(Number);

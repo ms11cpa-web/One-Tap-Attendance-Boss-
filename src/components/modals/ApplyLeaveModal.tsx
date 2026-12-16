@@ -1,3 +1,4 @@
+import { useWorkforceRevision } from '../../api/workforce-refresh';
 import React, { useState, useEffect } from 'react';
 import { apiRequest } from '../../api/client';
 import { LeaveCategory, AnnualLeaveSummary } from '../../types';
@@ -10,6 +11,7 @@ interface ApplyLeaveModalProps {
 }
 
 export const ApplyLeaveModal: React.FC<ApplyLeaveModalProps> = ({ isOpen, onClose, onSuccess }) => {
+  const workforceRevision=useWorkforceRevision();
   const [categories, setCategories] = useState<LeaveCategory[]>([]);
   const [annualLeave, setAnnualLeave] = useState<AnnualLeaveSummary|null>(null);
   const [selectedCat, setSelectedCat] = useState('');
@@ -31,9 +33,7 @@ export const ApplyLeaveModal: React.FC<ApplyLeaveModalProps> = ({ isOpen, onClos
       apiRequest<{ categories: LeaveCategory[] }>('/api/leaves/categories')
         .then(res => {
           setCategories(res.categories || []);
-          if (res.categories && res.categories.length > 0 && !selectedCat) {
-            setSelectedCat(res.categories[0].id);
-          }
+          setSelectedCat(current=>res.categories?.some(c=>c.id===current)?current:(res.categories?.[0]?.id||''));
         })
         .catch(console.error);
 
@@ -41,11 +41,14 @@ export const ApplyLeaveModal: React.FC<ApplyLeaveModalProps> = ({ isOpen, onClos
         .then(res => setAnnualLeave(res.annualLeave))
         .catch(console.error);
 
-      const today = new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Dhaka',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
-      setStartDate(today);
-      setEndDate(today);
     }
-  }, [isOpen]);
+  }, [isOpen,workforceRevision]);
+
+  useEffect(()=>{
+    if(!isOpen)return;
+    const today=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Dhaka',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
+    setStartDate(today);setEndDate(today);
+  },[isOpen]);
 
   useEffect(() => {
     if (!isOpen || !startDate || !endDate) return;
@@ -59,7 +62,7 @@ export const ApplyLeaveModal: React.FC<ApplyLeaveModalProps> = ({ isOpen, onClos
       .catch(err => { if (active) { setEstimate(null); setEstimateError(err instanceof Error ? err.message : 'Unable to estimate working days.'); } })
       .finally(() => { if (active) setEstimateLoading(false); });
     return () => { active = false; };
-  }, [isOpen, startDate, endDate, isHalfDay]);
+  }, [isOpen, startDate, endDate, isHalfDay,workforceRevision]);
 
   if (!isOpen) return null;
 

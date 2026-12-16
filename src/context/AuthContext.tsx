@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
 import { User, OfficeSettings } from '../types';
-import { apiRequest, setStoredToken, getStoredToken } from '../api/client';
+import { apiRequest, ApiError, setStoredToken, getStoredToken } from '../api/client';
+import { useWorkforceRevision } from '../api/workforce-refresh';
 
 interface AuthContextType {
   user: User | null;
@@ -17,6 +18,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [user, setUser] = useState<User | null>(null);
   const [settings, setSettings] = useState<OfficeSettings | null>(null);
   const [loading, setLoading] = useState(true);
+  const workforceRevision=useWorkforceRevision();
 
   const refreshMe = useCallback(async () => {
     try {
@@ -37,7 +39,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     refreshMe();
   }, [refreshMe]);
 
-  // Real user interaction extends a remembered device. No passive polling.
+  // Refresh connected office settings and identity, without clearing a valid
+  // session on a temporary network error.
+  useEffect(()=>{
+    if(!user||workforceRevision===0)return;
+    let active=true;
+    apiRequest<{user:User;settings:OfficeSettings}>('/api/auth/me').then(result=>{
+      if(active){setUser(result.user);setSettings(result.settings);}
+    }).catch(error=>{if(active&&error instanceof ApiError&&error.status===401){setUser(null);setSettings(null);}});
+    return()=>{active=false;};
+  },[user?.id,workforceRevision]);
+
+  // Real user interaction extends a remembered device. No passive polling of activity.
   useEffect(() => {
     if (!user) return;
     let lastActivity = 0;

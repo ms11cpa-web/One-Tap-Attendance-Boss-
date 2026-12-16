@@ -1,3 +1,4 @@
+import { useWorkforceRevision } from '../../api/workforce-refresh';
 import React,{useEffect,useState} from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { AGN_CONTACT } from '../../config/agn-contact';
@@ -48,10 +49,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
   pendingApprovalsCount = 0,
 }) => {
   const { user } = useAuth();
+  const workforceRevision=useWorkforceRevision();
   const [workplacePolicy,setWorkplacePolicy]=useState<{start:string;end:string;radius:number}>({start:'11:00',end:'19:00',radius:300});
   useEffect(()=>{if(!user)return;apiRequest<{schedule:{workStartTime:string;workEndTime:string};gps_radius_meters:number}>('/api/attendance/policy')
     .then(result=>setWorkplacePolicy({start:result.schedule.workStartTime,end:result.schedule.workEndTime,radius:result.gps_radius_meters}))
-    .catch(()=>{});},[user?.id]);
+    .catch(()=>{});},[user?.id,workforceRevision]);
   const isAdminOrManager = Boolean(user && user.role !== 'employee');
   const isSuperAdmin = user?.role === 'super_admin';
   const isAdmin = user?.role === 'super_admin' || user?.role === 'hr_admin';

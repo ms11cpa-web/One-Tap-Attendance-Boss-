@@ -1,4 +1,5 @@
-import React, { useState, useEffect } from 'react';
+import { useWorkforceRevision } from '../../api/workforce-refresh';
+import React, { useState, useEffect, useRef } from 'react';
 import { AccountSecurity } from './AccountSecurity';
 import { useAuth } from '../../context/AuthContext';
 import { apiRequest } from '../../api/client';
@@ -18,6 +19,10 @@ import {
 
 export const SettingsView: React.FC = () => {
   const { user } = useAuth();
+  const workforceRevision=useWorkforceRevision();
+  const lastRevision=useRef(workforceRevision);
+  const settingsDirty=useRef(false);
+  const savingRef=useRef(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -85,8 +90,10 @@ export const SettingsView: React.FC = () => {
       }
 
       setHolidays(hRes.holidays || []);
+      return true;
     } catch (err) {
       setStatusMsg({type:'error',text:err instanceof Error?err.message:'Failed to load settings.'});
+      return false;
     } finally {
       setLoading(false);
     }
@@ -96,13 +103,23 @@ export const SettingsView: React.FC = () => {
     fetchSettingsAndHolidays();
   }, []);
 
+  const reloadHolidays=async()=>{
+    try{const result=await apiRequest<{holidays:Holiday[]}>('/api/holidays');setHolidays(result.holidays||[]);return true;}
+    catch(error){setStatusMsg({type:'error',text:error instanceof Error?error.message:'Unable to refresh holidays.'});return false;}
+  };
+  useEffect(()=>{
+    if(lastRevision.current===workforceRevision)return;
+    lastRevision.current=workforceRevision;
+    if(savingRef.current)return;
+    if(settingsDirty.current)void reloadHolidays();else void fetchSettingsAndHolidays();
+  },[workforceRevision]);
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
-    setSaving(true);
+    savingRef.current=true;setSaving(true);
     setStatusMsg(null);
 
     try {
-      await apiRequest('/api/settings', {
+      const saved=await apiRequest<{recalculated_pending?:number}>('/api/settings', {
         method: 'PUT',
         body: JSON.stringify({
           company_name: companyName,
@@ -125,18 +142,22 @@ export const SettingsView: React.FC = () => {
         }),
       });
 
-      setStatusMsg({ type: 'success', text: 'Office policies and geofencing settings saved successfully.' });
+      settingsDirty.current=false;
+      const refreshed=await fetchSettingsAndHolidays();
+      const count=Number(saved.recalculated_pending??0);
+      setStatusMsg({ type: refreshed?'success':'error', text: `Office policies saved.${count? ` ${count} pending leave request(s) recalculated.`:''}${refreshed?'':' Refresh failed; reload before editing again.'}` });
     } catch (err: unknown) {
       setStatusMsg({
         type: 'error',
         text: err instanceof Error ? err.message : 'Failed to save settings.',
       });
     } finally {
-      setSaving(false);
+      savingRef.current=false;setSaving(false);
     }
   };
 
   const toggleDay = (day: string) => {
+    settingsDirty.current=true;
     if (weeklyHolidays.includes(day)) {
       setWeeklyHolidays(weeklyHolidays.filter(d => d !== day));
     } else {
@@ -149,7 +170,7 @@ export const SettingsView: React.FC = () => {
     if (!newHolName || !newHolStartDate) return;
     setAddingHol(true);
     try {
-      await apiRequest('/api/holidays', {
+      const result=await apiRequest<{recalculated_pending?:number}>('/api/holidays', {
         method: 'POST',
         body: JSON.stringify({
           name: newHolName,
@@ -164,7 +185,7 @@ export const SettingsView: React.FC = () => {
       setNewHolEndDate('');
       setNewHolDesc('');
       setNewHolFullDay(true);
-      await fetchSettingsAndHolidays();
+      if(await reloadHolidays())setStatusMsg({type:'success',text:`Holiday added. ${Number(result.recalculated_pending??0)} pending leave request(s) recalculated.`});
     } catch (err) {
       setStatusMsg({type:'error',text:err instanceof Error?err.message:'Failed to add holiday.'});
     } finally {
@@ -173,12 +194,12 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleDeleteHoliday = async (id: string) => {
-    if (!window.confirm('Delete this holiday? This may change historical calendar and absence reports.')) return;
+    if (!window.confirm('Delete this future holiday and recalculate affected pending leave requests?')) return;
     try {
-      await apiRequest(`/api/holidays/${id}`, { method: 'DELETE' });
-      await fetchSettingsAndHolidays();
+      const result=await apiRequest<{recalculated_pending?:number}>(`/api/holidays/${id}`, { method: 'DELETE' });
+      if(await reloadHolidays())setStatusMsg({type:'success',text:`Holiday deleted. ${Number(result.recalculated_pending??0)} pending leave request(s) recalculated.`});
     } catch (err) {
-      console.error('Delete holiday failed:', err);
+      setStatusMsg({type:'error',text:err instanceof Error?err.message:'Unable to delete holiday.'});
     }
   };
 
@@ -225,7 +246,7 @@ export const SettingsView: React.FC = () => {
         </div>
       )}
 
-      <form onSubmit={handleSaveSettings} className="space-y-6">
+      <form onSubmit={handleSaveSettings} onChangeCapture={()=>{settingsDirty.current=true;}} className="space-y-6">
         {/* Section 1: Office & Geofencing */}
         <div className="bg-white rounded-3xl p-6 border border-slate-200 shadow-sm space-y-4">
           <div className="flex items-center gap-2.5 pb-3 border-b border-slate-100">
@@ -507,7 +528,7 @@ export const SettingsView: React.FC = () => {
           </div>
         </form>
 
-        {editingHoliday && <form onSubmit={async e=>{e.preventDefault();try{await apiRequest(`/api/holidays/${editingHoliday.id}`,{method:'PUT',body:JSON.stringify({name:editingHoliday.name,start_date:editingHoliday.date,end_date:editingHoliday.end_date||editingHoliday.date,description:editingHoliday.description,is_full_day:editingHoliday.is_full_day})});setEditingHoliday(null);await fetchSettingsAndHolidays();}catch(error){window.alert(error instanceof Error?error.message:'Holiday edit failed');}}} className="rounded-xl border border-teal-200 bg-teal-50 p-4 space-y-3 text-xs">
+        {editingHoliday && <form onSubmit={async e=>{e.preventDefault();try{await apiRequest(`/api/holidays/${editingHoliday.id}`,{method:'PUT',body:JSON.stringify({name:editingHoliday.name,start_date:editingHoliday.date,end_date:editingHoliday.end_date||editingHoliday.date,description:editingHoliday.description,is_full_day:editingHoliday.is_full_day})});setEditingHoliday(null);await reloadHolidays();}catch(error){window.alert(error instanceof Error?error.message:'Holiday edit failed');}}} className="rounded-xl border border-teal-200 bg-teal-50 p-4 space-y-3 text-xs">
           <h3 className="font-bold text-teal-900">Edit holiday range</h3><div className="grid sm:grid-cols-2 gap-3">
           <label className="font-semibold">Holiday name<input className="w-full px-3 py-2 rounded-lg bg-white border" required value={editingHoliday.name} onChange={e=>setEditingHoliday({...editingHoliday,name:e.target.value})}/></label>
           <label className="font-semibold">Start date<input type="date" className="w-full px-3 py-2 rounded-lg bg-white border" required value={editingHoliday.date} onChange={e=>setEditingHoliday({...editingHoliday,date:e.target.value})}/></label>

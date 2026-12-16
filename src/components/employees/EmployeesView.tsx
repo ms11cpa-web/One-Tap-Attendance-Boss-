@@ -1,3 +1,4 @@
+import { useWorkforceRevision } from '../../api/workforce-refresh';
 import React, { useState, useEffect, useCallback } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { apiRequest } from '../../api/client';
@@ -24,6 +25,7 @@ import {
 
 export const EmployeesView: React.FC = () => {
   const { user: currentUser } = useAuth();
+  const workforceRevision=useWorkforceRevision();
   const [employees, setEmployees] = useState<User[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -85,7 +87,7 @@ export const EmployeesView: React.FC = () => {
 
   useEffect(() => {
     fetchEmployees();
-  }, [fetchEmployees]);
+  }, [fetchEmployees,workforceRevision]);
 
   const handleAddEmployee = async (e: React.FormEvent) => {
     e.preventDefault();

@@ -1,3 +1,5 @@
+import { changesWorkforce, notifyWorkforceChanged } from './workforce-refresh';
+
 export class ApiError extends Error {
   status: number;
   data: unknown;
@@ -29,6 +31,7 @@ export async function apiRequest<T = unknown>(
     ...options,
     headers,
     credentials: 'include',
+    cache: 'no-store',
   });
 
   if (!response.ok) {
@@ -43,10 +46,12 @@ export async function apiRequest<T = unknown>(
   }
 
   if (response.status === 204) {
+    if(changesWorkforce(endpoint,options.method??'GET'))notifyWorkforceChanged();
     return {} as T;
   }
-
-  return response.json();
+  const data=await response.json() as T;
+  if(changesWorkforce(endpoint,options.method??'GET'))notifyWorkforceChanged();
+  return data;
 }
 
 export async function downloadExcelReport(params: Record<string, string>): Promise<void> {
@@ -59,6 +64,7 @@ export async function downloadExcelReport(params: Record<string, string>): Promi
     method: 'GET',
     headers,
     credentials: 'include',
+    cache: 'no-store',
   });
 
   if (!response.ok) {

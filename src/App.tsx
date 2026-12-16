@@ -18,6 +18,7 @@ import { ApplyLeaveModal } from './components/modals/ApplyLeaveModal';
 import { ApplyRemoteModal } from './components/modals/ApplyRemoteModal';
 import { ApplyCorrectionModal } from './components/modals/ApplyCorrectionModal';
 import { apiRequest } from './api/client';
+import { notifyWorkforceChanged, useWorkforceRevision } from './api/workforce-refresh';
 import { RefreshCw } from 'lucide-react';
 import { AmbassadorAdminView } from './components/ambassadors/AmbassadorAdminView';
 import { AmbassadorPortal } from './components/ambassadors/AmbassadorPortal';
@@ -27,6 +28,7 @@ import { BossThemeProvider } from './theme/ThemeContext';
 
 const MainApp: React.FC = () => {
   const { user, loading } = useAuth();
+  const workforceRevision=useWorkforceRevision();
   const [currentTab, setCurrentTab] = useState<NavTab>(() => new URLSearchParams(window.location.search).get('hub') === 'campus' ? 'ambassadors' : 'dashboard');
 
   // Global modals
@@ -52,7 +54,27 @@ const MainApp: React.FC = () => {
 
   useEffect(() => {
     fetchPendingCounts();
-  }, [user]);
+  }, [user?.id,user?.role,workforceRevision]);
+
+  // One lightweight check per visible tab; actual data is fetched only when
+  // changed. A different browser/device does not share localStorage events.
+  useEffect(()=>{
+    if(!user)return;
+    let last:string|undefined,active=true,busy=false;
+    const check=async()=>{
+      if(busy||document.visibilityState!=='visible')return;
+      busy=true;
+      try{
+        const data=await apiRequest<{revision:string}>('/api/workforce/revision');
+        if(!active)return;
+        if(last!==undefined&&data.revision!==last)notifyWorkforceChanged(false);
+        last=data.revision;
+      }catch{/* retain current data if temporarily offline */}finally{busy=false;}
+    };
+    void check(); const timer=window.setInterval(check,30_000);
+    window.addEventListener('focus',check);document.addEventListener('visibilitychange',check);
+    return()=>{active=false;window.clearInterval(timer);window.removeEventListener('focus',check);document.removeEventListener('visibilitychange',check);};
+  },[user?.id]);
 
   if (loading) {
     return (

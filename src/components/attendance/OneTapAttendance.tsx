@@ -1,3 +1,4 @@
+import { useWorkforceRevision } from '../../api/workforce-refresh';
 import React, { useState, useEffect, useCallback } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { apiRequest } from '../../api/client';
@@ -47,6 +48,7 @@ export const OneTapAttendance: React.FC<OneTapAttendanceProps> = ({
   onOpenCorrectionModal,
 }) => {
   const { user } = useAuth();
+  const workforceRevision=useWorkforceRevision();
   const [loading, setLoading] = useState(true);
   const [data, setData] = useState<TodayAttendanceData | null>(null);
   const [actionLoading, setActionLoading] = useState(false);
@@ -118,7 +120,7 @@ export const OneTapAttendance: React.FC<OneTapAttendanceProps> = ({
 
   useEffect(() => {
     fetchTodayStatus();
-  }, [fetchTodayStatus]);
+  }, [fetchTodayStatus,workforceRevision]);
 
   // Refresh daily state after Bangladesh midnight without requiring a reload.
   useEffect(() => {

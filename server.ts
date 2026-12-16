@@ -72,7 +72,7 @@ async function startServer() {
           }
         }
       }
-      if (req.path.startsWith('/api/ambassadors/') || req.path.startsWith('/api/crm/')) res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Cache-Control', 'no-store');
       if (result.headers) {
         for (const [key, value] of Object.entries(result.headers)) {
           res.setHeader(key, value);

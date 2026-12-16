@@ -1,3 +1,4 @@
+import { useWorkforceRevision } from '../../api/workforce-refresh';
 import React, { useState, useEffect, useCallback } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { apiRequest, downloadExcelReport } from '../../api/client';
@@ -18,6 +19,7 @@ import {
 
 export const AttendanceHistoryView: React.FC = () => {
   const { user } = useAuth();
+  const workforceRevision=useWorkforceRevision();
   const [records, setRecords] = useState<AttendanceRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
@@ -54,14 +56,14 @@ export const AttendanceHistoryView: React.FC = () => {
 
   useEffect(() => {
     fetchRecords();
-  }, [fetchRecords]);
+  }, [fetchRecords,workforceRevision]);
 
   useEffect(()=>{
     if(!isAdminOrManager||!user)return;
     apiRequest<{employees:Array<{team?:string}>}>('/api/employees').then(result=>{
       setTeams([...new Set((result.employees||[]).map(item=>String(item.team||'').trim()).filter(Boolean))].sort((a,b)=>a.localeCompare(b)));
     }).catch(error=>console.error('Failed to load departments:',error));
-  },[isAdminOrManager,user]);
+  },[isAdminOrManager,user?.id,workforceRevision]);
 
   const handleExportExcel = async () => {
     setExporting(true);

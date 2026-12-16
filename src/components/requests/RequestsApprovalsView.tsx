@@ -1,3 +1,4 @@
+import { useWorkforceRevision } from '../../api/workforce-refresh';
 import React, { useState, useEffect, useCallback } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { apiRequest } from '../../api/client';
@@ -62,6 +63,7 @@ export const RequestsApprovalsView: React.FC<RequestsApprovalsViewProps> = ({
   onOpenCorrectionModal,
 }) => {
   const { user } = useAuth();
+  const workforceRevision=useWorkforceRevision();
   const [subTab, setSubTab] = useState<'leave' | 'remote' | 'corrections' | 'overtime'>(initialSubTab);
   const [loading, setLoading] = useState(true);
 
@@ -118,7 +120,7 @@ export const RequestsApprovalsView: React.FC<RequestsApprovalsViewProps> = ({
 
   useEffect(() => {
     fetchAllRequests();
-  }, [fetchAllRequests]);
+  }, [fetchAllRequests,workforceRevision]);
 
   const handleExecuteAction = async () => {
     if (!selectedActionItem || actionLoading) return;

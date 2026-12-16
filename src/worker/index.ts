@@ -116,7 +116,7 @@ export default {
         context.waitUntil(deliverPendingPush(env.DB,env,24).catch(err=>console.warn('[AGN push]',err instanceof Error?err.message:'unknown')));
       }
       const headers = new Headers(apiRes.headers || {});
-      if (url.pathname.startsWith('/api/ambassadors/') || url.pathname.startsWith('/api/crm/')) headers.set('Cache-Control', 'no-store');
+      headers.set('Cache-Control', 'no-store');
       if (!headers.has('Content-Type') && !apiRes.binary) {
         headers.set('Content-Type', 'application/json');
       }

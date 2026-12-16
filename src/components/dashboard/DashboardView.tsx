@@ -1,3 +1,4 @@
+import { useWorkforceRevision } from '../../api/workforce-refresh';
 import React, { useEffect, useState } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { apiRequest } from '../../api/client';
@@ -68,6 +69,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onOpenRemoteModal,
 }) => {
   const { user } = useAuth();
+  const workforceRevision=useWorkforceRevision();
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -84,7 +86,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   useEffect(() => {
     fetchDashboard();
-  }, []);
+  }, [workforceRevision]);
 
   if (loading) {
     return (

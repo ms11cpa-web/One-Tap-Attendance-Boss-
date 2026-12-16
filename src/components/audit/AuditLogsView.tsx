@@ -1,9 +1,11 @@
+import { useWorkforceRevision } from '../../api/workforce-refresh';
 import React, { useState, useEffect } from 'react';
 import { apiRequest } from '../../api/client.ts';
 import { AuditLog } from '../../types/index.ts';
 import { ShieldCheck, Clock, User, Filter, RefreshCw, KeyRound, CheckCircle2 } from 'lucide-react';
 
 export const AuditLogsView: React.FC = () => {
+  const workforceRevision=useWorkforceRevision();
   const [logs, setLogs] = useState<AuditLog[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -21,7 +23,7 @@ export const AuditLogsView: React.FC = () => {
 
   useEffect(() => {
     fetchLogs();
-  }, []);
+  }, [workforceRevision]);
 
   const formatTimestamp = (ts: number) => {
     return new Intl.DateTimeFormat('en-US', {

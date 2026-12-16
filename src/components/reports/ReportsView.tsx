@@ -1,3 +1,4 @@
+import { useWorkforceRevision } from '../../api/workforce-refresh';
 import React, { useEffect, useState } from 'react';
 import { apiRequest } from '../../api/client';
 import { useAuth } from '../../context/AuthContext';
@@ -16,6 +17,7 @@ import {
 
 export const ReportsView: React.FC = () => {
   const { user } = useAuth();
+  const workforceRevision=useWorkforceRevision();
   const [startDate, setStartDate] = useState(() => {const t=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Dhaka',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());return `${t.slice(0,7)}-01`;});
   const [endDate, setEndDate] = useState(() => new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Dhaka',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date()));
   const [teams, setTeams] = useState<string[]>([]);
@@ -24,7 +26,7 @@ export const ReportsView: React.FC = () => {
   const [statusMsg, setStatusMsg] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
   const isAdminOrManager = Boolean(user && user.role !== 'employee');
-  useEffect(()=>{if(isAdminOrManager&&user){apiRequest<{employees:Array<{team:string}>}>('/api/employees').then(r=>setTeams([...new Set((r.employees||[]).map(e=>e.team).filter(Boolean))].sort((a,b)=>a.localeCompare(b)))).catch(console.error);}},[isAdminOrManager,user]);
+  useEffect(()=>{if(isAdminOrManager&&user){apiRequest<{employees:Array<{team:string}>}>('/api/employees').then(r=>setTeams([...new Set((r.employees||[]).map(e=>e.team).filter(Boolean))].sort((a,b)=>a.localeCompare(b)))).catch(console.error);}},[isAdminOrManager,user?.id,workforceRevision]);
 
   const handleDownload = async () => {
     if(!startDate||!endDate||startDate>endDate){setStatusMsg({type:'error',message:'Choose a valid date range. The end date must not precede the start date.'});return;}

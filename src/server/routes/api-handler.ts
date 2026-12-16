@@ -15,6 +15,7 @@ import { verifyLocationGeofence } from '../utils/geo.ts';
 import { generateBossExcelWorkbook } from '../reports/excel.ts';
 import { closePreviousOpenShifts } from '../utils/attendance-rollover.ts';
 import { applyManualAttendanceUpdate, validateAttendanceAdjustment, type ManualAttendanceInput } from '../utils/manual-attendance.ts';
+import { planPendingLeaveRecalculations, type ScheduleChange } from '../utils/pending-leave-recalculation.ts';
 import { calculateLeaveBreakdown, calculateLeaveDetails, ensureLeaveBalances, getAnnualLeaveSummary, getEmployeeSchedule, getHolidaysInRange, getLeavePolicy, isValidDateString, parseDaysByYear, parseWeeklyHolidays, getEmployeeScheduleTimeline, getHalfDaySchedule, type DateBreakdown } from '../utils/workforce.ts';
 
 export const REMEMBER_IDLE_MS = 20 * 24 * 60 * 60 * 1000;
@@ -379,6 +380,13 @@ export async function handleApiRequest(
   const todayDateStr = getDhakaDateString();
   const dayOfWeek = getDhakaDayOfWeek(todayDateStr);
 
+  if(urlPath==='/api/workforce/revision'&&normalizedMethod==='GET'){
+    const last=await db.prepare(`SELECT id,timestamp FROM audit_logs WHERE resource_type IN
+      ('attendance','attendance_correction','employee_schedule','employee_annual_leave','leave_balance','leave','remote_work','overtime','settings','holiday')
+      OR action IN ('CREATE_EMPLOYEE','UPDATE_EMPLOYEE','DELETE_EMPLOYEE') ORDER BY timestamp DESC,id DESC LIMIT 1`).first<{id:string;timestamp:number}>();
+    return {status:200,data:{revision:`${todayDateStr}:${last?.timestamp??0}:${last?.id??''}`}};
+  }
+
   if (urlPath === '/api/attendance/today' && normalizedMethod === 'GET') {
     // Calendar-day rollover is server-side, using Asia/Dhaka rather than the phone clock.
     await closePreviousOpenShifts(db, todayDateStr, user.id);
@@ -441,9 +449,9 @@ export async function handleApiRequest(
           office_longitude: settings.office_longitude,
           permitted_radius_meters: settings.permitted_radius_meters,
           max_gps_accuracy_meters: settings.max_gps_accuracy_meters,
-          work_start_time: settings.work_start_time,
-          work_end_time: settings.work_end_time,
-          grace_period_minutes: settings.grace_period_minutes,
+          work_start_time: employeeSchedule.workStartTime,
+          work_end_time: employeeSchedule.workEndTime,
+          grace_period_minutes: employeeSchedule.gracePeriodMinutes,
         },
       },
     };
@@ -1384,11 +1392,11 @@ export async function handleApiRequest(
     const reason=String(body.reason||'').trim().slice(0,1000);
     if(req.status==='approved'&&reason.length<5)return {status:400,data:{error:'Provide a reason of at least 5 characters when cancelling approved leave.'}};
     const token=crypto.randomUUID(); const now=Date.now();
-    const breakdown=parseDaysByYear(req.days_by_year,Number(String(req.start_date).slice(0,4)),Number(req.days_count)||1);
+    const breakdown=parseDaysByYear(req.days_by_year,Number(String(req.start_date).slice(0,4)),Number(req.days_count??1));
     const wasApproved=req.status==='approved';
     const cancellationReason=reason||'Cancelled by requester';
-    const statements=[db.prepare(`UPDATE leave_requests SET status='cancelled',action_token=?,approved_by=?,action_reason=?,action_timestamp=? WHERE id=? AND status=?`)
-      .bind(token,user.name,cancellationReason,now,id,req.status)];
+    const statements=[db.prepare(`UPDATE leave_requests SET status='cancelled',action_token=?,approved_by=?,action_reason=?,action_timestamp=? WHERE id=? AND status=? AND days_count=? AND COALESCE(calculation_snapshot,'')=?`)
+      .bind(token,user.name,cancellationReason,now,id,req.status,Number(req.days_count),String(req.calculation_snapshot||''))];
     for(const [yearText,days] of Object.entries(breakdown)){
       if(wasApproved){
         statements.push(db.prepare(`UPDATE leave_balances SET used_days=MAX(0,used_days-?) WHERE user_id=? AND category_id=? AND year=?
@@ -1443,12 +1451,13 @@ export async function handleApiRequest(
     const category=await db.prepare('SELECT requires_balance FROM leave_categories WHERE id=?').bind(req.category_id).first<{requires_balance:number}>();
     if(!category)return {status:404,data:{error:'Leave category no longer exists.'}};
     const legacyReservationYear=req.created_at?Number(getDhakaDateString(new Date(Number(req.created_at))).slice(0,4)):Number(String(req.start_date).slice(0,4));
-    let breakdown=parseDaysByYear(req.days_by_year,legacyReservationYear,Number(req.days_count)||1);
+    let breakdown=parseDaysByYear(req.days_by_year,legacyReservationYear,Number(req.days_count??1));
     let calculationSnapshot=String(req.calculation_snapshot||'');
-    let daysCount=Number(req.days_count)||Object.values(breakdown).reduce((sum,n)=>sum+n,0);
+    let daysCount=Number(req.days_count??Object.values(breakdown).reduce((sum,n)=>sum+n,0));
+    if(action==='approved'&&daysCount<=0)return {status:409,data:{error:'This request now has no chargeable working days. Cancel or reject it instead.'}};
     const token=crypto.randomUUID();const now=Date.now();
     const reconciliationStatements:ReturnType<typeof db.prepare>[]=[];
-    if(action==='approved'&&!calculationSnapshot){
+    if(action==='approved'){
       try{
         const timeline=await getEmployeeScheduleTimeline(db,String(req.user_id));
         const schedule=timeline.forDate(String(req.start_date));
@@ -1456,10 +1465,24 @@ export async function handleApiRequest(
         const holidays=await getHolidaysInRange(db,String(req.start_date),String(req.end_date));
         const calculation=calculateLeaveDetails({startDate:String(req.start_date),endDate:String(req.end_date),isHalfDay:Number(req.is_half_day)===1,
           weeklyHolidays:schedule.weeklyHolidays,weeklyHolidaysForDate:date=>timeline.forDate(date).weeklyHolidays,holidays,
-          excludeWeeklyHolidays:policy.excludeWeeklyHolidays,excludePublicHolidays:policy.excludePublicHolidays});
+          excludeWeeklyHolidays:policy.excludeWeeklyHolidays,excludePublicHolidays:policy.excludePublicHolidays,allowZero:true});
+        // A concurrent policy change may have happened after the pending request
+        // was submitted. Recheck future dates on approval, keeping recorded past
+        // working-day calculations intact.
+        if(calculationSnapshot){
+          try{
+            const old=JSON.parse(calculationSnapshot);
+            if(Array.isArray(old.chargeableDates)&&Array.isArray(old.excludedDates)){
+              calculation.chargeableDates=[...old.chargeableDates.filter((d:{date:string})=>d.date<todayDateStr),...calculation.chargeableDates.filter(d=>d.date>=todayDateStr)];
+              calculation.excludedDates=[...old.excludedDates.filter((d:{date:string})=>d.date<todayDateStr),...calculation.excludedDates.filter(d=>d.date>=todayDateStr)];
+              calculation.breakdown={};
+              for(const d of calculation.chargeableDates)calculation.breakdown[d.date.slice(0,4)]=(calculation.breakdown[d.date.slice(0,4)]||0)+Number(d.days);
+            }
+          }catch{/* legacy malformed snapshot */}
+        }
         const newBreakdown=calculation.breakdown;
         const newDaysCount=Object.values(newBreakdown).reduce((sum,n)=>sum+n,0);
-        if(newDaysCount<=0)return {status:409,data:{error:'This legacy request has no chargeable working days under the current policy. Reject or cancel it and submit a corrected request if needed.'}};
+        if(newDaysCount<=0)return {status:409,data:{error:'This request has no chargeable working days under the current policy. Reject or cancel it and submit a corrected request if needed.'}};
         const oldBreakdown=breakdown;
         const years=[...new Set([...Object.keys(oldBreakdown),...Object.keys(newBreakdown)])].sort();
         for(const yearText of years){
@@ -1480,11 +1503,11 @@ export async function handleApiRequest(
         breakdown=newBreakdown;daysCount=newDaysCount;
         calculationSnapshot=JSON.stringify({version:1,policy:{excludeWeeklyHolidays:policy.excludeWeeklyHolidays,excludePublicHolidays:policy.excludePublicHolidays},
           chargeableDates:calculation.chargeableDates,excludedDates:calculation.excludedDates,legacyReconciledAt:Date.now()});
-      }catch(error){return {status:409,data:{error:error instanceof Error?error.message:'Unable to recalculate this legacy leave request.'}};}
+      }catch(error){return {status:409,data:{error:error instanceof Error?error.message:'Unable to recalculate this pending leave request.'}};}
     }
     for(const yearText of Object.keys(breakdown))await ensureLeaveBalances(db,String(req.user_id),Number(yearText),requester?.joining_date);
-    const statements=[db.prepare(`UPDATE leave_requests SET status=?,days_count=?,days_by_year=?,calculation_snapshot=?,approved_by=?,action_reason=?,action_timestamp=?,action_token=? WHERE id=? AND status='pending'`)
-      .bind(action,daysCount,JSON.stringify(breakdown),calculationSnapshot||null,user.name,actionReason,now,token,id),...reconciliationStatements];
+    const statements=[db.prepare(`UPDATE leave_requests SET status=?,days_count=?,days_by_year=?,calculation_snapshot=?,approved_by=?,action_reason=?,action_timestamp=?,action_token=? WHERE id=? AND status='pending' AND days_count=? AND COALESCE(calculation_snapshot,'')=?`)
+      .bind(action,daysCount,JSON.stringify(breakdown),calculationSnapshot||null,user.name,actionReason,now,token,id,Number(req.days_count),String(req.calculation_snapshot||'')),...reconciliationStatements];
     for(const [yearText,days] of Object.entries(breakdown)){
       const year=Number(yearText);
       statements.push(db.prepare(`UPDATE leave_balances SET pending_days=MAX(0,pending_days-?),used_days=used_days+? WHERE user_id=? AND category_id=? AND year=?
@@ -1870,8 +1893,10 @@ export async function handleApiRequest(
     const currentYear=Number(getDhakaDateString().slice(0,4));
     const year=Number(query.year||currentYear);
     if(!Number.isInteger(year)||year<2000||year>2100)return {status:400,data:{error:'Invalid leave year.'}};
+    const scheduleDate=String(query.schedule_date||getDhakaDateString());
+    if(!isValidDateString(scheduleDate))return {status:400,data:{error:'Choose a valid schedule date.'}};
     if(year>=currentYear)await ensureLeaveBalances(db,targetId,year,String(target.joining_date));
-    const [balances,history,transactions,schedule,policy]=await Promise.all([
+    const [balances,history,transactions,timeline,policy]=await Promise.all([
       db.prepare(`SELECT lc.id AS category_id,lc.name,lc.color,lc.paid,lc.requires_balance,lc.default_days_per_year,
         COALESCE((SELECT ee.annual_days FROM employee_leave_entitlements ee WHERE ee.user_id=? AND ee.category_id=lc.id AND ee.effective_from_year<=? ORDER BY ee.effective_from_year DESC LIMIT 1),lc.default_days_per_year) AS annual_entitlement_days,
         COALESCE(lb.id,'') AS id,COALESCE(lb.year,?) AS year,COALESCE(lb.allocated_days,0) AS allocated_days,
@@ -1883,13 +1908,13 @@ export async function handleApiRequest(
         .bind(targetId,`${year}-12-31`,`${year}-01-01`).all(),
       db.prepare(`SELECT lt.*,lc.name AS category_name FROM leave_transactions lt JOIN leave_categories lc ON lc.id=lt.category_id
         WHERE lt.user_id=? AND lt.year=? ORDER BY lt.created_at DESC LIMIT 100`).bind(targetId,year).all(),
-      getEmployeeSchedule(db,targetId),getLeavePolicy(db),
+      getEmployeeScheduleTimeline(db,targetId),getLeavePolicy(db),
     ]);
     const [annualLeave, allowanceChanges]=await Promise.all([
       getAnnualLeaveSummary(db,targetId,year),
       db.prepare('SELECT id,previous_days,allocated_days,reason,updated_at FROM employee_annual_leave_changes WHERE user_id=? AND year=? ORDER BY updated_at DESC LIMIT 100').bind(targetId,year).all(),
     ]);
-    return {status:200,data:{employee:target,year,annualLeave,allowanceChanges:allowanceChanges.results||[],balances:balances.results||[],history:history.results||[],transactions:transactions.results||[],schedule:{...schedule,effectiveFrom:getDhakaDateString()},policy}};
+    return {status:200,data:{employee:target,year,annualLeave,allowanceChanges:allowanceChanges.results||[],balances:balances.results||[],history:history.results||[],transactions:transactions.results||[],schedule:{...timeline.forDate(scheduleDate),effectiveFrom:scheduleDate},activeSchedule:timeline.forDate(getDhakaDateString()),scheduleVersions:timeline.versions,policy}};
   }
 
   const leaveEntitlementMatch=urlPath.match(/^\/api\/employees\/([^/]+)\/leave-entitlements$/);
@@ -2044,20 +2069,26 @@ export async function handleApiRequest(
     const targetId=leaveScheduleMatch[1];const target=await db.prepare('SELECT id FROM users WHERE id=?').bind(targetId).first();
     if(!target)return {status:404,data:{error:'Employee not found.'}};
     const effectiveFrom=String(body.effective_from||getDhakaDateString());
-    if(!isValidDateString(effectiveFrom))return {status:400,data:{error:'Choose a valid schedule effective date.'}};
+    if(!isValidDateString(effectiveFrom)||effectiveFrom<todayDateStr)return {status:400,data:{error:'Choose today or a future effective date. Historical schedules and attendance are preserved.'}};
     const existingHistory=await db.prepare('SELECT id FROM employee_work_schedule_history WHERE user_id=? LIMIT 1').bind(targetId).first();
-    const current=await getEmployeeSchedule(db,targetId,effectiveFrom);
+    const existingTimeline=await getEmployeeScheduleTimeline(db,targetId);
+    const current=existingTimeline.forDate(effectiveFrom);
     const weekly=Array.isArray(body.weekly_holidays)?body.weekly_holidays:current.weeklyHolidays;
     const validDays=['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
     if(!Array.isArray(weekly)||weekly.some(day=>!validDays.includes(String(day))))return {status:400,data:{error:'Choose valid weekly holiday days.'}};
     const start=String(body.work_start_time||current.workStartTime);const end=String(body.work_end_time||current.workEndTime);
     const grace=body.grace_period_minutes===undefined?current.gracePeriodMinutes:Number(body.grace_period_minutes);
     const half=body.half_day_hours===undefined?current.halfDayHours:Number(body.half_day_hours);
-    const duration=body.scheduled_duration_minutes===undefined?current.scheduledDurationMinutes:Number(body.scheduled_duration_minutes);
+    const explicitDuration=body.scheduled_duration_minutes===undefined?undefined:Number(body.scheduled_duration_minutes);
     const startMinutes=Number(start.slice(0,2))*60+Number(start.slice(3));const endMinutes=Number(end.slice(0,2))*60+Number(end.slice(3));
     const shiftMinutes=endMinutes-startMinutes;
-    if(!/^([01]\d|2[0-3]):[0-5]\d$/.test(start)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(end)||endMinutes<=startMinutes||!Number.isInteger(grace)||grace<0||grace>240||!Number.isFinite(half)||half<=0||half*60>=duration||!Number.isInteger(duration)||duration<60||duration>shiftMinutes||new Set(weekly).size===7)
-      return {status:400,data:{error:'Enter valid working hours, a valid grace period, a daily duration within the shift, and a half-day threshold shorter than the scheduled day.'}};
+    if(!/^([01]\d|2[0-3]):[0-5]\d$/.test(start)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(end)||shiftMinutes<60)
+      return {status:400,data:{error:'End time must be at least 60 minutes after start time; overnight shifts are not supported.'}};
+    const duration=explicitDuration??((start!==current.workStartTime||end!==current.workEndTime)?shiftMinutes:current.scheduledDurationMinutes);
+    if(!Number.isInteger(duration)||duration<60||duration>shiftMinutes)return {status:400,data:{error:`Scheduled minutes must be between 60 and ${shiftMinutes} for these shift times.`}};
+    if(!Number.isInteger(grace)||grace<0||grace>240)return {status:400,data:{error:'Grace period must be 0–240 whole minutes.'}};
+    if(!Number.isFinite(half)||half<=0||half*60>=duration)return {status:400,data:{error:'Half-day hours must be greater than zero and shorter than the scheduled shift.'}};
+    if(new Set(weekly).size===7)return {status:400,data:{error:'At least one day must be a working day.'}};
     const weeklyJson=JSON.stringify([...new Set(weekly)]);const now=Date.now();
     const statements=[db.prepare(`INSERT INTO employee_work_schedules(user_id,weekly_holidays_json,work_start_time,work_end_time,grace_period_minutes,scheduled_duration_minutes,half_day_hours,updated_by,updated_at)
       VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET weekly_holidays_json=excluded.weekly_holidays_json,
@@ -2069,13 +2100,21 @@ export async function handleApiRequest(
         VALUES(?,?,?,?,?,?,?,?,?,?,?)`).bind('sch_base_'+targetId,targetId,'1970-01-01',JSON.stringify(current.weeklyHolidays),current.workStartTime,current.workEndTime,current.gracePeriodMinutes,current.scheduledDurationMinutes,current.halfDayHours,user.id,now));
     }
     statements.push(db.prepare(`INSERT INTO employee_work_schedule_history(id,user_id,effective_from,weekly_holidays_json,work_start_time,work_end_time,grace_period_minutes,scheduled_duration_minutes,half_day_hours,updated_by,updated_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id,effective_from) DO UPDATE SET weekly_holidays_json=excluded.weekly_holidays_json,
+      VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id,effective_from) DO UPDATE SET id=excluded.id,weekly_holidays_json=excluded.weekly_holidays_json,
       work_start_time=excluded.work_start_time,work_end_time=excluded.work_end_time,grace_period_minutes=excluded.grace_period_minutes,
       scheduled_duration_minutes=excluded.scheduled_duration_minutes,half_day_hours=excluded.half_day_hours,updated_by=excluded.updated_by,updated_at=excluded.updated_at`)
-      .bind('sch_'+crypto.randomUUID(),targetId,effectiveFrom,weeklyJson,start,end,grace,duration,half,user.id,now));
+       .bind('sch_custom_'+crypto.randomUUID(),targetId,effectiveFrom,weeklyJson,start,end,grace,duration,half,user.id,now));
+    const proposed={weeklyHolidays:[...new Set(weekly.map(String))],workStartTime:start,workEndTime:end,gracePeriodMinutes:grace,scheduledDurationMinutes:duration,halfDayHours:half};
+    const next=existingTimeline.versions.find(v=>v.effectiveFrom>effectiveFrom);
+    let recalculated=0;
+    try{
+      const plan=await planPendingLeaveRecalculations(db,{actorId:user.id,userId:targetId,fromDate:effectiveFrom,
+        schedules:new Map([[targetId,{effectiveFrom,schedule:proposed,until:next?.effectiveFrom}]]),reason:'Employee work schedule changed'});
+      statements.push(...plan.statements);recalculated=plan.count;
+    }catch(error){return {status:409,data:{error:error instanceof Error?error.message:'Unable to recalculate pending leave. Schedule not saved.'}};}
     try{await db.batch(statements);}catch(error){return {status:409,data:{error:error instanceof Error?error.message:'Unable to save employee schedule.'}};}
-    await logAudit(db,user,'UPDATE_EMPLOYEE_SCHEDULE','employee_schedule',targetId,{effectiveFrom,weeklyHolidays:weekly,start,end,grace,duration,half},context.ip);
-    return {status:200,data:{success:true}};
+    await logAudit(db,user,'UPDATE_EMPLOYEE_SCHEDULE','employee_schedule',targetId,{effectiveFrom,weeklyHolidays:weekly,start,end,grace,duration,half,recalculated},context.ip);
+    return {status:200,data:{success:true,schedule:{...proposed,effectiveFrom},recalculated_pending:recalculated}};
   }
 
   // Permanent deletion is only available for ordinary employees with no
@@ -2328,9 +2367,14 @@ export async function handleApiRequest(
     const customSchedules=(await db.prepare('SELECT user_id FROM employee_work_schedules').all<{user_id:string}>()).results||[];
     const customScheduleIds=new Set(customSchedules.map(row=>String(row.user_id)));
     const scheduleStatements:ReturnType<typeof db.prepare>[]=[];
+    const scheduleChanges=new Map<string,ScheduleChange>();
     for(const employee of usersForGlobalSchedule){
-      if(customScheduleIds.has(String(employee.id)))continue;
-      const history=await db.prepare('SELECT id FROM employee_work_schedule_history WHERE user_id=? ORDER BY effective_from ASC LIMIT 1').bind(employee.id).first();
+      const timeline=await getEmployeeScheduleTimeline(db,employee.id);
+      const customVersions=timeline.versions.filter(v=>!v.id.startsWith('sch_base_')&&!v.id.startsWith('sch_global_'));
+      if(customScheduleIds.has(String(employee.id))&&(!customVersions.length||customVersions.some(v=>v.effectiveFrom<=effectiveDate)))continue;
+      const history=timeline.versions[0];
+      const next=timeline.versions.find(v=>v.effectiveFrom>effectiveDate);
+      scheduleChanges.set(employee.id,{effectiveFrom:effectiveDate,until:next?.effectiveFrom,schedule:{weeklyHolidays:[...new Set(weekly.map(String))],workStartTime:workStartTime,workEndTime:workEndTime,gracePeriodMinutes:graceMinutes,scheduledDurationMinutes:duration,halfDayHours:halfDayHours}});
       if(!history&&oldSchedule){
         scheduleStatements.push(db.prepare(`INSERT OR IGNORE INTO employee_work_schedule_history(id,user_id,effective_from,weekly_holidays_json,work_start_time,work_end_time,grace_period_minutes,scheduled_duration_minutes,half_day_hours,updated_by,updated_at)
           VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
@@ -2342,17 +2386,22 @@ export async function handleApiRequest(
         half_day_hours=excluded.half_day_hours,updated_by=excluded.updated_by,updated_at=excluded.updated_at`)
         .bind('sch_global_'+employee.id+'_'+effectiveDate.replace(/-/g,''),employee.id,effectiveDate,weeklyJson,workStartTime,workEndTime,graceMinutes,duration,halfDayHours,user.id,settingsNow));
     }
-    await db.batch([
+    let revised=0;
+    try{
+      const plan=await planPendingLeaveRecalculations(db,{actorId:user.id,fromDate:todayDateStr,schedules:scheduleChanges,policy:{excludeWeeklyHolidays:excludeWeekly===1,excludePublicHolidays:excludePublic===1},reason:'Office schedule or leave policy changed'});
+      revised=plan.count;
+      await db.batch([
       db.prepare(`UPDATE office_settings SET company_name=?,office_name=?,office_latitude=?,office_longitude=?,
         permitted_radius_meters=?,max_gps_accuracy_meters=?,work_start_time=?,work_end_time=?,scheduled_duration_minutes=?,
         grace_period_minutes=?,weekly_holidays=?,exclude_weekly_holidays_from_leave=?,exclude_public_holidays_from_leave=?,
         carry_forward_enabled=?,carry_forward_limit=?,prorate_new_joiners=?,half_day_hours=?,overtime_policy=?,updated_at=? WHERE id='default'`)
         .bind(companyName,officeName,officeLatitude,officeLongitude,permittedRadius,maxGpsAccuracy,workStartTime,workEndTime,duration,
           graceMinutes,weeklyJson,excludeWeekly,excludePublic,carryForward,carryLimit,prorate,halfDayHours,overtimePolicy,settingsNow),
-      ...scheduleStatements,
+      ...scheduleStatements,...plan.statements,
     ]);
+    }catch(error){return {status:409,data:{error:`Office settings were not saved. ${error instanceof Error?error.message:'Unable to reconcile pending leave.'}`}};}
     await logAudit(db,user,'UPDATE_OFFICE_SETTINGS','settings','default',{officeName,permittedRadius,workStartTime,workEndTime,graceMinutes,weekly,excludeWeekly,excludePublic,carryForward,carryLimit,prorate,halfDayHours,overtimePolicy},context.ip);
-    return {status:200,data:{success:true,message:'Office and leave policies saved.'}};
+    return {status:200,data:{success:true,message:'Office and leave policies saved.',recalculated_pending:revised}};
   }
 
   if (urlPath === '/api/holidays' && normalizedMethod === 'GET') {
@@ -2386,12 +2435,16 @@ export async function handleApiRequest(
     const conflict=await db.prepare(`SELECT id,name FROM holidays WHERE date<=? AND COALESCE(end_date,date)>=? LIMIT 1`).bind(endDate,date).first<{id:string;name:string}>();
     if(conflict)return {status:409,data:{error:`This date range overlaps the existing holiday “${conflict.name}”. Edit the existing holiday instead.`}};
     const holId = 'hol_' + crypto.randomUUID();
-    await db.prepare(`INSERT INTO holidays (id,name,date,end_date,is_full_day,applicable_office,description,created_at) VALUES(?,?,?,?,?,'all',?,?)`)
-      .bind(holId,name,date,endDate,isFullDay,desc,Date.now()).run();
+    let revised=0;
+    try{
+      const holidays=(await db.prepare('SELECT id,date,end_date,is_full_day,name FROM holidays').all<{id:string;date:string;end_date:string|null;is_full_day:number;name:string}>()).results||[];
+      const plan=await planPendingLeaveRecalculations(db,{actorId:user.id,fromDate:date,throughDate:endDate,holidays:[...holidays,{id:holId,date,end_date:endDate,is_full_day:isFullDay,name}],reason:'Company holiday added'});
+      await db.batch([db.prepare(`INSERT INTO holidays (id,name,date,end_date,is_full_day,applicable_office,description,created_at) VALUES(?,?,?,?,?,'all',?,?)`).bind(holId,name,date,endDate,isFullDay,desc,Date.now()),...plan.statements]);revised=plan.count;
+    }catch(error){return {status:409,data:{error:`Holiday was not saved. ${error instanceof Error?error.message:'Unable to reconcile pending leave.'}`}};}
 
     await logAudit(db, user, 'ADD_HOLIDAY', 'holiday', holId, { name, date, end_date: endDate }, context.ip);
 
-    return { status: 200, data: { success: true, message: 'Holiday added.' } };
+    return { status: 200, data: { success: true, message: 'Holiday added.', recalculated_pending:revised } };
   }
 
   if (urlPath.startsWith('/api/holidays/') && normalizedMethod === 'PUT') {
@@ -2409,9 +2462,16 @@ export async function handleApiRequest(
     }else if(date<todayDateStr)return {status:400,data:{error:'A future holiday cannot be moved into the past. Add a separately audited historical holiday if required.'}};
     const conflict=await db.prepare('SELECT id,name FROM holidays WHERE id<>? AND date<=? AND COALESCE(end_date,date)>=? LIMIT 1').bind(id,end,date).first<{id:string;name:string}>();
     if(conflict)return {status:409,data:{error:`This date range overlaps “${conflict.name}”.`}};
-    await db.prepare('UPDATE holidays SET name=?,date=?,end_date=?,description=?,is_full_day=? WHERE id=?').bind(name,date,end,description,isFullDay,id).run();
-    await logAudit(db,user,'EDIT_HOLIDAY','holiday',id,{name,date,end},context.ip);
-    return {status:200,data:{success:true}};
+    let revised=0;
+    try{
+      const holidays=(await db.prepare('SELECT id,date,end_date,is_full_day,name FROM holidays').all<{id:string;date:string;end_date:string|null;is_full_day:number;name:string}>()).results||[];
+      const fromDate=date<String(existing.date)?date:String(existing.date),throughDate=end>existingEnd?end:existingEnd;
+      const changed=date!==String(existing.date)||end!==existingEnd||isFullDay!==Number(existing.is_full_day);
+      const plan=changed?await planPendingLeaveRecalculations(db,{actorId:user.id,fromDate,throughDate,holidays:[...holidays.filter(h=>h.id!==id),{id,date,end_date:end,is_full_day:isFullDay,name}],reason:'Company holiday edited'}):{statements:[],count:0};
+      await db.batch([db.prepare('UPDATE holidays SET name=?,date=?,end_date=?,description=?,is_full_day=? WHERE id=?').bind(name,date,end,description,isFullDay,id),...plan.statements]);revised=plan.count;
+    }catch(error){return {status:409,data:{error:`Holiday was not saved. ${error instanceof Error?error.message:'Unable to reconcile pending leave.'}`}};}
+    await logAudit(db,user,'EDIT_HOLIDAY','holiday',id,{name,date,end,revised},context.ip);
+    return {status:200,data:{success:true,recalculated_pending:revised}};
   }
   if (urlPath.startsWith('/api/holidays/') && normalizedMethod === 'DELETE') {
     if (user.role !== 'super_admin' && user.role !== 'hr_admin') {
@@ -2423,11 +2483,16 @@ export async function handleApiRequest(
     if(!holiday)return {status:404,data:{error:'Holiday not found.'}};
     if(String(holiday.end_date||holiday.date)<=todayDateStr||String(holiday.date)<=todayDateStr)
       return {status:409,data:{error:'Past holidays are retained as historical records and cannot be deleted.'}};
-    await db.prepare('DELETE FROM holidays WHERE id = ?').bind(holId).run();
+    let revised=0;
+    try{
+      const holidays=(await db.prepare('SELECT id,date,end_date,is_full_day,name FROM holidays').all<{id:string;date:string;end_date:string|null;is_full_day:number;name:string}>()).results||[];
+      const plan=await planPendingLeaveRecalculations(db,{actorId:user.id,fromDate:holiday.date,throughDate:String(holiday.end_date||holiday.date),holidays:holidays.filter(h=>h.id!==holId),reason:'Company holiday removed'});
+      await db.batch([db.prepare('DELETE FROM holidays WHERE id=?').bind(holId),...plan.statements]);revised=plan.count;
+    }catch(error){return {status:409,data:{error:`Holiday was not deleted. ${error instanceof Error?error.message:'Unable to reconcile pending leave.'}`}};}
 
-    await logAudit(db, user, 'DELETE_HOLIDAY', 'holiday', holId, {}, context.ip);
+    await logAudit(db, user, 'DELETE_HOLIDAY', 'holiday', holId, {revised}, context.ip);
 
-    return { status: 200, data: { success: true } };
+    return { status: 200, data: { success: true,recalculated_pending:revised } };
   }
 
   // -------------------------------------------------------------

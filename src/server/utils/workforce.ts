@@ -44,6 +44,7 @@ export function parseWeeklyHolidays(value: unknown, fallback: string[] = ['Frida
 }
 
 export interface EmployeeScheduleTimeline {
+  versions: Array<EmployeeSchedule & {effectiveFrom:string; id:string}>;
   forDate(date: string): EmployeeSchedule;
 }
 
@@ -73,6 +74,7 @@ export async function getEmployeeScheduleTimeline(db: D1DatabaseLike, userId: st
   const legacySchedule=custom?scheduleFromRow(custom,'weekly_holidays_json'):officeSchedule;
   const historyRows=history.results||[];
   return {
+    versions:historyRows.map(row=>({...scheduleFromRow(row,'weekly_holidays_json'),effectiveFrom:String(row.effective_from),id:String(row.id)})),
     forDate(date:string):EmployeeSchedule{
       let selected:Record<string,unknown>|null=null;
       for(const row of historyRows){if(String(row.effective_from)<=date)selected=row;else break;}
@@ -122,6 +124,7 @@ export function calculateLeaveDetails(input: {
   holidays: Array<{ date: string; end_date?: string | null; is_full_day?: number; name?: string }>;
   excludeWeeklyHolidays: boolean;
   excludePublicHolidays: boolean;
+  allowZero?: boolean;
 }): { breakdown: DateBreakdown; chargeableDates: Array<{date:string;days:number}>; excludedDates: Array<{date:string;reason:string}> } {
   const { startDate, endDate, isHalfDay, weeklyHolidays, weeklyHolidaysForDate, holidays, excludeWeeklyHolidays, excludePublicHolidays } = input;
   if (!isValidDateString(startDate) || !isValidDateString(endDate) || endDate < startDate) {
@@ -152,7 +155,7 @@ export function calculateLeaveDetails(input: {
     chargeableDates.push({date,days:dayCharge});
   }
   const total = Object.values(breakdown).reduce((sum, days) => sum + days, 0);
-  if (total <= 0) throw new Error('The selected dates contain no chargeable working days under the current holiday policy.');
+  if (total <= 0 && !input.allowZero) throw new Error('The selected dates contain no chargeable working days under the current holiday policy.');
   return {breakdown,chargeableDates,excludedDates};
 }
 
@@ -178,7 +181,7 @@ export function parseDaysByYear(value: unknown, fallbackYear: number, fallbackDa
       for (const [year, days] of Object.entries(parsed)) {
         if (/^\d{4}$/.test(year) && Number.isFinite(Number(days)) && Number(days) > 0) result[year] = Number(days);
       }
-      if (Object.keys(result).length) return result;
+      if (Object.keys(result).length || fallbackDays===0) return result;
     }
   } catch { /* legacy rows use the start year */ }
   return { [String(fallbackYear)]: fallbackDays };
