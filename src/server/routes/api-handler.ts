@@ -16,7 +16,8 @@ import { generateBossExcelWorkbook } from '../reports/excel.ts';
 import { closePreviousOpenShifts } from '../utils/attendance-rollover.ts';
 import { applyManualAttendanceUpdate, validateAttendanceAdjustment, type ManualAttendanceInput } from '../utils/manual-attendance.ts';
 import { planPendingLeaveRecalculations, type ScheduleChange } from '../utils/pending-leave-recalculation.ts';
-import { calculateLeaveBreakdown, calculateLeaveDetails, ensureLeaveBalances, getAnnualLeaveSummary, getEmployeeSchedule, getHolidaysInRange, getLeavePolicy, isValidDateString, parseDaysByYear, parseWeeklyHolidays, getEmployeeScheduleTimeline, getHalfDaySchedule, type DateBreakdown } from '../utils/workforce.ts';
+import { planScheduleAttendanceRecalculation } from '../utils/schedule-attendance-recalculation.ts';
+import { calculateLeaveBreakdown, calculateLeaveDetails, ensureLeaveBalances, getAnnualLeaveSummary, getEmployeeSchedule, getHolidaysInRange, getLeavePolicy, isValidDateString, parseDaysByYear, parseWeeklyHolidays, getEmployeeScheduleTimeline, getHalfDaySchedule, isCustomScheduleVersion, sameEmployeeSchedule, scheduleFromRow, type DateBreakdown } from '../utils/workforce.ts';
 
 export const REMEMBER_IDLE_MS = 20 * 24 * 60 * 60 * 1000;
 export const SHORT_SESSION_MS = 12 * 60 * 60 * 1000;
@@ -81,33 +82,31 @@ export async function getUserFromSession(
   };
 }
 
+function prepareAudit(db:D1DatabaseLike,user:UserSession|null,action:string,resourceType:string,resourceId:string|null,details:Record<string,unknown>,ip='127.0.0.1'){
+  return db.prepare(`INSERT INTO audit_logs (id,user_id,user_name,action,resource_type,resource_id,details,ip_address,timestamp)
+    VALUES (?,?,?,?,?,?,?,?,?)`).bind('aud_'+crypto.randomUUID(),user?.id??'system',user?.name??'System',action,resourceType,resourceId,JSON.stringify(details),ip,Date.now());
+}
+
 export async function logAudit(
-  db: D1DatabaseLike,
-  user: UserSession | null,
-  action: string,
-  resourceType: string,
-  resourceId: string | null,
-  details: Record<string, unknown>,
-  ip = '127.0.0.1'
+  db: D1DatabaseLike, user: UserSession | null, action: string, resourceType: string,
+  resourceId: string | null, details: Record<string, unknown>, ip = '127.0.0.1'
 ) {
-  const logId = 'aud_' + Math.random().toString(36).substring(2, 11);
-  await db
-    .prepare(
-      `INSERT INTO audit_logs (id, user_id, user_name, action, resource_type, resource_id, details, ip_address, timestamp)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .bind(
-      logId,
-      user ? user.id : 'system',
-      user ? user.name : 'System',
-      action,
-      resourceType,
-      resourceId,
-      JSON.stringify(details),
-      ip,
-      Date.now()
-    )
-    .run();
+  await prepareAudit(db,user,action,resourceType,resourceId,details,ip).run();
+}
+
+// The effective date belongs to the audited settings change, not the day
+// the editor happens to reopen. Existing deployments need no schema change.
+async function getOfficeScheduleEffectiveFrom(db:D1DatabaseLike):Promise<string|null>{
+  const prior=await db.prepare("SELECT details,timestamp FROM audit_logs WHERE action='UPDATE_OFFICE_SETTINGS' ORDER BY timestamp DESC,rowid DESC LIMIT 1").first<{details:string;timestamp:number}>();
+  if(!prior)return null;
+  try{
+    const details=JSON.parse(prior.details);
+    if(Object.hasOwn(details,'scheduleEffectiveFrom')){
+      const date=details.scheduleEffectiveFrom;
+      return typeof date==='string'&&isValidDateString(date)?date:null;
+    }
+  }catch{/* older audit row */}
+  return Number.isFinite(prior.timestamp)?getDhakaDateString(new Date(prior.timestamp)):null;
 }
 
 /**
@@ -1914,7 +1913,7 @@ export async function handleApiRequest(
       getAnnualLeaveSummary(db,targetId,year),
       db.prepare('SELECT id,previous_days,allocated_days,reason,updated_at FROM employee_annual_leave_changes WHERE user_id=? AND year=? ORDER BY updated_at DESC LIMIT 100').bind(targetId,year).all(),
     ]);
-    return {status:200,data:{employee:target,year,annualLeave,allowanceChanges:allowanceChanges.results||[],balances:balances.results||[],history:history.results||[],transactions:transactions.results||[],schedule:{...timeline.forDate(scheduleDate),effectiveFrom:scheduleDate},activeSchedule:timeline.forDate(getDhakaDateString()),scheduleVersions:timeline.versions,policy}};
+    return {status:200,data:{employee:target,year,annualLeave,allowanceChanges:allowanceChanges.results||[],balances:balances.results||[],history:history.results||[],transactions:transactions.results||[],schedule:{...timeline.forDate(scheduleDate),effectiveFrom:scheduleDate},activeSchedule:{...timeline.forDate(getDhakaDateString()),effectiveFrom:timeline.effectiveFromFor(getDhakaDateString())},scheduleVersions:timeline.versions,policy}};
   }
 
   const leaveEntitlementMatch=urlPath.match(/^\/api\/employees\/([^/]+)\/leave-entitlements$/);
@@ -2069,7 +2068,9 @@ export async function handleApiRequest(
     const targetId=leaveScheduleMatch[1];const target=await db.prepare('SELECT id FROM users WHERE id=?').bind(targetId).first();
     if(!target)return {status:404,data:{error:'Employee not found.'}};
     const effectiveFrom=String(body.effective_from||getDhakaDateString());
-    if(!isValidDateString(effectiveFrom)||effectiveFrom<todayDateStr)return {status:400,data:{error:'Choose today or a future effective date. Historical schedules and attendance are preserved.'}};
+    if(!isValidDateString(effectiveFrom)||effectiveFrom<'1970-01-02')return {status:400,data:{error:'Choose a valid effective date after 1 January 1970.'}};
+    const recalculateAttendance=body.recalculate_attendance===true;
+    if(recalculateAttendance&&user.role!=='super_admin')return {status:403,data:{error:'Only Super Admin can recalculate completed attendance.'}};
     const existingHistory=await db.prepare('SELECT id FROM employee_work_schedule_history WHERE user_id=? LIMIT 1').bind(targetId).first();
     const existingTimeline=await getEmployeeScheduleTimeline(db,targetId);
     const current=existingTimeline.forDate(effectiveFrom);
@@ -2105,16 +2106,24 @@ export async function handleApiRequest(
       scheduled_duration_minutes=excluded.scheduled_duration_minutes,half_day_hours=excluded.half_day_hours,updated_by=excluded.updated_by,updated_at=excluded.updated_at`)
        .bind('sch_custom_'+crypto.randomUUID(),targetId,effectiveFrom,weeklyJson,start,end,grace,duration,half,user.id,now));
     const proposed={weeklyHolidays:[...new Set(weekly.map(String))],workStartTime:start,workEndTime:end,gracePeriodMinutes:grace,scheduledDurationMinutes:duration,halfDayHours:half};
-    const next=existingTimeline.versions.find(v=>v.effectiveFrom>effectiveFrom);
+    // An existing future personal override wins at its effective date. An
+    // inherited office version must not terminate the new personal override.
+    const next=existingTimeline.versions.find(v=>v.effectiveFrom>effectiveFrom&&isCustomScheduleVersion(v.id)&&!sameEmployeeSchedule(v,proposed));
+    const changes=new Map([[targetId,{effectiveFrom,schedule:proposed,until:next?.effectiveFrom}]]);
     let recalculated=0;
+    let attendance={recalculated:0,skipped:0,reviewedOvertime:0};
     try{
       const plan=await planPendingLeaveRecalculations(db,{actorId:user.id,userId:targetId,fromDate:effectiveFrom,
-        schedules:new Map([[targetId,{effectiveFrom,schedule:proposed,until:next?.effectiveFrom}]]),reason:'Employee work schedule changed'});
+        schedules:changes,reason:'Employee work schedule changed'});
       statements.push(...plan.statements);recalculated=plan.count;
-    }catch(error){return {status:409,data:{error:error instanceof Error?error.message:'Unable to recalculate pending leave. Schedule not saved.'}};}
-    try{await db.batch(statements);}catch(error){return {status:409,data:{error:error instanceof Error?error.message:'Unable to save employee schedule.'}};}
-    await logAudit(db,user,'UPDATE_EMPLOYEE_SCHEDULE','employee_schedule',targetId,{effectiveFrom,weeklyHolidays:weekly,start,end,grace,duration,half,recalculated},context.ip);
-    return {status:200,data:{success:true,schedule:{...proposed,effectiveFrom},recalculated_pending:recalculated}};
+      if(recalculateAttendance){
+        const result=await planScheduleAttendanceRecalculation(db,{schedules:changes,fromDate:effectiveFrom,today:todayDateStr,actor:user,ip:context.ip||'127.0.0.1'});
+        statements.push(...result.statements);attendance=result.counts;
+      }
+      statements.push(prepareAudit(db,user,'UPDATE_EMPLOYEE_SCHEDULE','employee_schedule',targetId,{effectiveFrom,weeklyHolidays:weekly,start,end,grace,duration,half,recalculated,attendance,previous:current,until:next?.effectiveFrom??null},context.ip));
+      await db.batch(statements);
+    }catch(error){return {status:409,data:{error:error instanceof Error?error.message:'Unable to save employee schedule and reconcile affected records.'}};}
+    return {status:200,data:{success:true,schedule:{...proposed,effectiveFrom},recalculated_pending:recalculated,recalculated_attendance:attendance.recalculated,skipped_attendance:attendance.skipped,reviewed_overtime:attendance.reviewedOvertime}};
   }
 
   // Permanent deletion is only available for ordinary employees with no
@@ -2329,8 +2338,9 @@ export async function handleApiRequest(
   // SETTINGS & HOLIDAYS
   // -------------------------------------------------------------
   if (urlPath === '/api/settings' && normalizedMethod === 'GET') {
-    const settings = await db.prepare(`SELECT * FROM office_settings WHERE id = 'default'`).first();
-    return { status: 200, data: { settings } };
+    const settings = await db.prepare(`SELECT * FROM office_settings WHERE id = 'default'`).first<Record<string,unknown>>();
+    const schedule_effective_from=await getOfficeScheduleEffectiveFrom(db);
+    return { status: 200, data: { settings:settings?{...settings,schedule_effective_from}:null } };
   }
 
   if (urlPath === '/api/settings' && normalizedMethod === 'PUT') {
@@ -2360,36 +2370,60 @@ export async function handleApiRequest(
     if(endMinutes<=startMinutes)return {status:400,data:{error:'End time must be later than start time. Overnight shifts are not supported in this attendance policy.'}};
     const duration=endMinutes-startMinutes;
     if(halfDayHours*60>=duration)return {status:400,data:{error:'Half-day threshold must be shorter than the scheduled working day.'}};
-    const settingsNow=Date.now();const effectiveDate=todayDateStr;const weeklyJson=JSON.stringify([...new Set(weekly)]);
+    const settingsNow=Date.now();
+    const effectiveDate=String(body.schedule_effective_from||body.effective_from||todayDateStr);
+    if(!isValidDateString(effectiveDate)||effectiveDate<'1970-01-02'||effectiveDate>todayDateStr)
+      return {status:400,data:{error:'Choose today or an earlier valid office schedule effective date.'}};
+    const weeklyJson=JSON.stringify([...new Set(weekly)]);
     const oldSchedule=await db.prepare("SELECT work_start_time,work_end_time,scheduled_duration_minutes,grace_period_minutes,weekly_holidays,half_day_hours FROM office_settings WHERE id='default'")
-      .first<{work_start_time:string;work_end_time:string;scheduled_duration_minutes:number;grace_period_minutes:number;weekly_holidays:string;half_day_hours:number}>();
-    const usersForGlobalSchedule=(await db.prepare("SELECT id FROM users WHERE role<>'super_admin'").all<{id:string}>()).results||[];
-    const customSchedules=(await db.prepare('SELECT user_id FROM employee_work_schedules').all<{user_id:string}>()).results||[];
-    const customScheduleIds=new Set(customSchedules.map(row=>String(row.user_id)));
+      .first<Record<string,unknown>>();
+    const previousEffective=await getOfficeScheduleEffectiveFrom(db);
+    const proposed={weeklyHolidays:[...new Set(weekly.map(String))],workStartTime,workEndTime,gracePeriodMinutes:graceMinutes,scheduledDurationMinutes:duration,halfDayHours};
+    const previousSchedule=oldSchedule?scheduleFromRow(oldSchedule,'weekly_holidays'):null;
+    const applySchedule=!previousSchedule||!sameEmployeeSchedule(previousSchedule,proposed)||effectiveDate<todayDateStr;
+    const recordedEffective=applySchedule?effectiveDate:previousEffective;
     const scheduleStatements:ReturnType<typeof db.prepare>[]=[];
     const scheduleChanges=new Map<string,ScheduleChange>();
-    for(const employee of usersForGlobalSchedule){
-      const timeline=await getEmployeeScheduleTimeline(db,employee.id);
-      const customVersions=timeline.versions.filter(v=>!v.id.startsWith('sch_base_')&&!v.id.startsWith('sch_global_'));
-      if(customScheduleIds.has(String(employee.id))&&(!customVersions.length||customVersions.some(v=>v.effectiveFrom<=effectiveDate)))continue;
-      const history=timeline.versions[0];
-      const next=timeline.versions.find(v=>v.effectiveFrom>effectiveDate);
-      scheduleChanges.set(employee.id,{effectiveFrom:effectiveDate,until:next?.effectiveFrom,schedule:{weeklyHolidays:[...new Set(weekly.map(String))],workStartTime:workStartTime,workEndTime:workEndTime,gracePeriodMinutes:graceMinutes,scheduledDurationMinutes:duration,halfDayHours:halfDayHours}});
-      if(!history&&oldSchedule){
-        scheduleStatements.push(db.prepare(`INSERT OR IGNORE INTO employee_work_schedule_history(id,user_id,effective_from,weekly_holidays_json,work_start_time,work_end_time,grace_period_minutes,scheduled_duration_minutes,half_day_hours,updated_by,updated_at)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
-          .bind('sch_base_'+employee.id,employee.id,'1970-01-01',oldSchedule.weekly_holidays,oldSchedule.work_start_time,oldSchedule.work_end_time,oldSchedule.grace_period_minutes,oldSchedule.scheduled_duration_minutes,oldSchedule.half_day_hours,user.id,settingsNow));
+    if(applySchedule){
+      const usersForGlobalSchedule=(await db.prepare("SELECT id FROM users WHERE role<>'super_admin'").all<{id:string}>()).results||[];
+      const customSchedules=(await db.prepare('SELECT user_id FROM employee_work_schedules').all<{user_id:string}>()).results||[];
+      const customScheduleIds=new Set(customSchedules.map(row=>String(row.user_id)));
+      for(const employee of usersForGlobalSchedule){
+        const timeline=await getEmployeeScheduleTimeline(db,employee.id);
+        const customVersions=timeline.versions.filter(v=>isCustomScheduleVersion(v.id));
+        // A personal schedule is never replaced by a backdated office default.
+        if(customScheduleIds.has(String(employee.id))&&(!customVersions.length||customVersions.some(v=>v.effectiveFrom<=effectiveDate)))continue;
+        if(customVersions.some(v=>v.effectiveFrom<=effectiveDate))continue;
+        const nextCustom=customVersions.find(v=>v.effectiveFrom>effectiveDate);
+        const nextFutureGlobal=timeline.versions.find(v=>v.id.startsWith('sch_global_')&&v.effectiveFrom>todayDateStr);
+        const until=[nextCustom?.effectiveFrom,nextFutureGlobal?.effectiveFrom].filter((v):v is string=>Boolean(v)).sort()[0];
+        scheduleChanges.set(employee.id,{effectiveFrom:effectiveDate,until,schedule:proposed});
+        if(!timeline.versions.length&&oldSchedule){
+          scheduleStatements.push(db.prepare(`INSERT OR IGNORE INTO employee_work_schedule_history(id,user_id,effective_from,weekly_holidays_json,work_start_time,work_end_time,grace_period_minutes,scheduled_duration_minutes,half_day_hours,updated_by,updated_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
+            .bind('sch_base_'+employee.id,employee.id,'1970-01-01',oldSchedule.weekly_holidays,oldSchedule.work_start_time,oldSchedule.work_end_time,oldSchedule.grace_period_minutes,oldSchedule.scheduled_duration_minutes,oldSchedule.half_day_hours,user.id,settingsNow));
+        }
+        scheduleStatements.push(db.prepare(`INSERT INTO employee_work_schedule_history(id,user_id,effective_from,weekly_holidays_json,work_start_time,work_end_time,grace_period_minutes,scheduled_duration_minutes,half_day_hours,updated_by,updated_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id,effective_from) DO UPDATE SET id=excluded.id,weekly_holidays_json=excluded.weekly_holidays_json,work_start_time=excluded.work_start_time,
+          work_end_time=excluded.work_end_time,grace_period_minutes=excluded.grace_period_minutes,scheduled_duration_minutes=excluded.scheduled_duration_minutes,
+          half_day_hours=excluded.half_day_hours,updated_by=excluded.updated_by,updated_at=excluded.updated_at`)
+          .bind('sch_global_'+employee.id+'_'+effectiveDate.replace(/-/g,''),employee.id,effectiveDate,weeklyJson,workStartTime,workEndTime,graceMinutes,duration,halfDayHours,user.id,settingsNow));
+        // Correct later office copies through TODAY only. Retain their IDs and
+        // dates as audit history; the effective period collapses equal versions.
+        if(effectiveDate<todayDateStr)scheduleStatements.push(db.prepare(`UPDATE employee_work_schedule_history SET weekly_holidays_json=?,work_start_time=?,work_end_time=?,
+          grace_period_minutes=?,scheduled_duration_minutes=?,half_day_hours=?,updated_by=?,updated_at=?
+          WHERE user_id=? AND substr(id,1,11)='sch_global_' AND effective_from>? AND effective_from<=?
+          AND (? IS NULL OR effective_from<?)`)
+          .bind(weeklyJson,workStartTime,workEndTime,graceMinutes,duration,halfDayHours,user.id,settingsNow,employee.id,effectiveDate,todayDateStr,until??null,until??null));
       }
-      scheduleStatements.push(db.prepare(`INSERT INTO employee_work_schedule_history(id,user_id,effective_from,weekly_holidays_json,work_start_time,work_end_time,grace_period_minutes,scheduled_duration_minutes,half_day_hours,updated_by,updated_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id,effective_from) DO UPDATE SET weekly_holidays_json=excluded.weekly_holidays_json,work_start_time=excluded.work_start_time,
-        work_end_time=excluded.work_end_time,grace_period_minutes=excluded.grace_period_minutes,scheduled_duration_minutes=excluded.scheduled_duration_minutes,
-        half_day_hours=excluded.half_day_hours,updated_by=excluded.updated_by,updated_at=excluded.updated_at`)
-        .bind('sch_global_'+employee.id+'_'+effectiveDate.replace(/-/g,''),employee.id,effectiveDate,weeklyJson,workStartTime,workEndTime,graceMinutes,duration,halfDayHours,user.id,settingsNow));
     }
     let revised=0;
+    let attendance={recalculated:0,skipped:0,reviewedOvertime:0};
     try{
-      const plan=await planPendingLeaveRecalculations(db,{actorId:user.id,fromDate:todayDateStr,schedules:scheduleChanges,policy:{excludeWeeklyHolidays:excludeWeekly===1,excludePublicHolidays:excludePublic===1},reason:'Office schedule or leave policy changed'});
+      const plan=await planPendingLeaveRecalculations(db,{actorId:user.id,fromDate:applySchedule?effectiveDate:todayDateStr,schedules:scheduleChanges,policy:{excludeWeeklyHolidays:excludeWeekly===1,excludePublicHolidays:excludePublic===1},policyEffectiveFrom:todayDateStr,reason:'Office schedule or leave policy changed'});
       revised=plan.count;
+      const attendancePlan=body.recalculate_attendance===true?await planScheduleAttendanceRecalculation(db,{schedules:scheduleChanges,fromDate:effectiveDate,today:todayDateStr,actor:user,ip:context.ip||'127.0.0.1'}):{statements:[],counts:attendance};
+      attendance=attendancePlan.counts;
       await db.batch([
       db.prepare(`UPDATE office_settings SET company_name=?,office_name=?,office_latitude=?,office_longitude=?,
         permitted_radius_meters=?,max_gps_accuracy_meters=?,work_start_time=?,work_end_time=?,scheduled_duration_minutes=?,
@@ -2397,11 +2431,11 @@ export async function handleApiRequest(
         carry_forward_enabled=?,carry_forward_limit=?,prorate_new_joiners=?,half_day_hours=?,overtime_policy=?,updated_at=? WHERE id='default'`)
         .bind(companyName,officeName,officeLatitude,officeLongitude,permittedRadius,maxGpsAccuracy,workStartTime,workEndTime,duration,
           graceMinutes,weeklyJson,excludeWeekly,excludePublic,carryForward,carryLimit,prorate,halfDayHours,overtimePolicy,settingsNow),
-      ...scheduleStatements,...plan.statements,
+      ...scheduleStatements,...plan.statements,...attendancePlan.statements,
+      prepareAudit(db,user,'UPDATE_OFFICE_SETTINGS','settings','default',{officeName,permittedRadius,workStartTime,workEndTime,graceMinutes,weekly,excludeWeekly,excludePublic,carryForward,carryLimit,prorate,halfDayHours,overtimePolicy,scheduleEffectiveFrom:recordedEffective,previousSchedule,previousEffective,recalculated_pending:revised,attendance,affectedEmployees:scheduleChanges.size},context.ip)
     ]);
-    }catch(error){return {status:409,data:{error:`Office settings were not saved. ${error instanceof Error?error.message:'Unable to reconcile pending leave.'}`}};}
-    await logAudit(db,user,'UPDATE_OFFICE_SETTINGS','settings','default',{officeName,permittedRadius,workStartTime,workEndTime,graceMinutes,weekly,excludeWeekly,excludePublic,carryForward,carryLimit,prorate,halfDayHours,overtimePolicy},context.ip);
-    return {status:200,data:{success:true,message:'Office and leave policies saved.',recalculated_pending:revised}};
+    }catch(error){return {status:409,data:{error:`Office settings were not saved. ${error instanceof Error?error.message:'Unable to reconcile affected records.'}`}};}
+    return {status:200,data:{success:true,message:'Office and leave policies saved.',schedule_effective_from:recordedEffective,recalculated_pending:revised,recalculated_attendance:attendance.recalculated,skipped_attendance:attendance.skipped,reviewed_overtime:attendance.reviewedOvertime}};
   }
 
   if (urlPath === '/api/holidays' && normalizedMethod === 'GET') {

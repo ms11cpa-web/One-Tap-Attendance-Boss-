@@ -31,6 +31,7 @@ export interface OfficeSettings {
   work_start_time: string;
   work_end_time: string;
   scheduled_duration_minutes: number;
+  schedule_effective_from?: string | null;
   grace_period_minutes: number;
   weekly_holidays: string; // JSON string e.g. '["Friday","Saturday"]'
   timezone: string;

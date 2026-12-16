@@ -9,6 +9,7 @@ type Options={
   schedules?:Map<string,ScheduleChange>;
   holidays?:HolidayRow[];
   policy?:{excludeWeeklyHolidays:boolean;excludePublicHolidays:boolean};
+  policyEffectiveFrom?:string;
   reason:string;
 };
 
@@ -24,7 +25,8 @@ export async function planPendingLeaveRecalculations(db:D1DatabaseLike, options:
   if(options.throughDate){sql+=' AND lr.start_date<=?';params.push(options.throughDate);}
   const pending=(await db.prepare(sql).bind(...params).all<Record<string,unknown>>()).results||[];
   if(!pending.length)return {statements:[],count:0};
-  const policy=options.policy??await getLeavePolicy(db);
+  const previousPolicy=await getLeavePolicy(db);
+  const policy=options.policy??previousPolicy;
   const holidays=options.holidays??(await db.prepare('SELECT id,date,end_date,is_full_day,name FROM holidays').all<HolidayRow>()).results??[];
   const timelineCache=new Map<string,Awaited<ReturnType<typeof getEmployeeScheduleTimeline>>>();
   const updates:D1PreparedStatementLike[]=[],releases:D1PreparedStatementLike[]=[],reserves:D1PreparedStatementLike[]=[];
@@ -38,7 +40,7 @@ export async function planPendingLeaveRecalculations(db:D1DatabaseLike, options:
     const start=String(req.start_date),end=String(req.end_date);
     const details=calculateLeaveDetails({startDate:start,endDate:end,isHalfDay:Number(req.is_half_day)===1,
       weeklyHolidays:scheduleFor(start).weeklyHolidays,weeklyHolidaysForDate:date=>scheduleFor(date).weeklyHolidays,
-      holidays, ...policy,allowZero:true});
+      holidays, ...policy,policyForDate:date=>options.policyEffectiveFrom&&date<options.policyEffectiveFrom?previousPolicy:policy,allowZero:true});
     let original:{chargeableDates?:Array<{date:string;days:number}>;excludedDates?:Array<{date:string;reason:string}>}|null=null;
     try{original=JSON.parse(String(req.calculation_snapshot||'null'));}catch{/* legacy row */}
     if(original&&Array.isArray(original.chargeableDates)&&Array.isArray(original.excludedDates)){

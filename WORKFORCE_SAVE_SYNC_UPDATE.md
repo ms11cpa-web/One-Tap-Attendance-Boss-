@@ -1,46 +1,55 @@
-# Workforce save and synchronization update
+# Workforce save, synchronization and effective-date correction
 
-## Prerequisite
-Install the annual leave pool update first (migration 0021 must already exist and have been applied to the production D1 database). This is an incremental patch for that version. It adds no migrations and changes no dependency manifests, lockfiles, Cloudflare resource IDs, or secrets.
+This cumulative patch supersedes the earlier Workforce Save Sync patch. It requires the earlier Annual Leave Pool release and migration 0021. It has no new migrations, dependency/lockfile changes, Cloudflare configuration changes, or secrets.
 
-## Changes
-- Schedule changes are stored with an effective date. The employee editor reads that date back after saving and lists saved versions; today's active schedule is displayed separately. Hours, duration, grace period and half-day fields are validated.
-- Attendance and the employee policy use the employee's active schedule, not blindly the office default.
-- Office and employee schedule changes and company holiday changes recalculate affected pending leave requests and pooled reservations in the same D1 batch. Approved requests and completed attendance are not rewritten. If the new pending reservations would exceed the available allowance, the policy change is rejected rather than silently overdraw the pool. A pending request reduced to zero days can be cancelled or rejected, but cannot be approved as paid leave.
-- Affected workforce views refresh following a successful edit. Same-origin tabs receive a refresh notification; other visible browser sessions check the workforce revision about every 30 seconds and on focus. Refreshes retain unsaved schedule/allowance drafts.
-- API reads are not cached. Current leave summaries and attendance displays refresh without changing historical records.
+## Behavior
+- Schedule saves reload the requested effective date, and display the active version separately.
+- Office Settings now offers an effective date of today or an earlier date. On confirmation, the office default is corrected from that date through the present (including any later office-default copies in that range). Explicit individual overrides continue to take precedence. Unrelated settings, such as GPS and leave policy flags, apply today.
+- Employee Work Schedule accepts earlier, current and future dates. Later distinct personal schedule versions are preserved. The employee schedule still overrides office defaults.
+- A Super Admin may select recalculation of completed attendance for a backdated schedule. Calculated lateness, shortfall, total elapsed duration, status, overtime and schedule snapshots are recomputed from existing IN/OUT timestamps; punch times, GPS, and verification are never overwritten. Approved leave and reviewed overtime are preserved. Pending overtime is updated/cancelled or created for review. Incomplete or invalid shifts and records conflicting with approved full-day leave are skipped; reviewed overtime differences are reported for manual review. Audit records contain before/after metrics.
+- Existing pending leave reservations are recalculated transactionally; revisions that overdraw a pooled allowance are rejected. Approved leave is not modified. The backdated schedule may also affect calculated absence/working-day summaries.
+- Workforce views refresh locally on successful mutation and remotely on focus or an approximately 30-second visible-tab revision check. Requests bypass stale API caching. Unchanged office settings saves do not reset the recorded schedule effective date.
 
-## Install (Windows PowerShell in VS Code)
-Open the existing cloned One-Tap-Attendance-Boss-GitHub directory, not a new directory. Before extracting, check git status and keep any other work safe. Download the patch ZIP to Downloads first, then:
+## Install from existing VS Code repository
+Download Boss-Backdated-Schedule-Patch.zip first. Check the working tree. Keep any other changes safe. Run the following in PowerShell:
 
 ```powershell
+cd "$HOME\Downloads\One-Tap-Attendance-Boss-GitHub"
+git status
 Test-Path .\migrations\0021_employee_annual_leave_pool.sql
-Test-Path "$HOME\Downloads\Boss-Workforce-Save-Sync-Patch.zip"
-Expand-Archive -LiteralPath "$HOME\Downloads\Boss-Workforce-Save-Sync-Patch.zip" -DestinationPath "." -Force
+Test-Path "$HOME\Downloads\Boss-Backdated-Schedule-Patch.zip"
+```
+
+Both path checks should be True. Then run:
+
+```powershell
+Expand-Archive -LiteralPath "$HOME\Downloads\Boss-Backdated-Schedule-Patch.zip" -DestinationPath "." -Force
 npm.cmd run typecheck
 npm.cmd test
 npm.cmd run test:smoke
 npm.cmd run build
 ```
 
-Both Test-Path checks should be True. Stop if any check fails. With the prior update deployed, no new remote D1 migration is required. If unsure, use:
-```powershell
-npx.cmd wrangler d1 migrations list boss-production-db --remote
-```
+Stop if any verification fails. Otherwise:
 
-Then, after successful checks and reviewing the diff, stage and push only the affected source and new documentation/test:
 ```powershell
 git add src server.ts tests/workforce-save-sync.test.mjs WORKFORCE_SAVE_SYNC_UPDATE.md
-git status
 git diff --cached --stat
-git commit -m "Fix employee schedule persistence and workforce synchronization"
+git status
+git commit -m "Support backdated work schedules and audited attendance recalculation"
 git push origin main
 ```
 
-Wait for the Cloudflare Workers build to complete successfully. Reload the app and close/reopen any installed PWA if necessary. Do not change bun.lock or package-lock.json for this patch, and do not upload ZIP files, node_modules, or extracted duplicate directories to GitHub.
+Wait for Cloudflare to deploy successfully. Back up the production D1 database before applying a retroactive policy correction; the patch itself does not change data on deployment.
 
-## Deployment acceptance
-As Super Admin, open an employee's Work schedule, choose today's date, change the times/day offs, save and close/reopen. Confirm the current active schedule, saved version, and same date's values match. Save a future dated version; it must appear in saved versions without changing today's active hours. Review employee attendance policy, dashboard, leave balances and pending requests; on another signed-in device refresh or wait for the next revision check. Check a pending request changed by a weekly off/holiday and compare its reserved days. Confirm an approved leave and a completed attendance record remain unchanged. Use a test employee where practical.
+```powershell
+npx.cmd wrangler d1 export boss-production-db --remote --output "$HOME\Downloads\boss-before-schedule-correction.sql"
+```
+
+Keep this database export private; do not commit it. Do not upload ZIP archives, node_modules, or extracted duplicate directories.
+
+## Apply the December 1 correction
+As Super Admin, open Office Settings > Working Hours & Lateness Calculation. Select Effective from 2026-12-01, Office Start 10:00, Office End 18:30, leave the intended grace and weekly off days intact, and check Recalculate completed attendance from original punches. Confirm the retroactive operation and review the result. The active office period should read 2026-12-01 after reopening. If an employee has intentional individual hours, use their Work Schedule individually rather than overwriting personal overrides. Review the audit history and a few December 1–15 attendance records. Check previously reviewed overtime flagged by the save separately; their decisions remain unchanged. Incomplete shifts remain unchanged.
 
 ## Verification
-Local source TypeScript check, 71 automated tests, 18 smoke checks, and production build passed. Five additional route/database tests use in-memory SQLite and exercise effective-dated schedules and attendance settings, pending and approved leave, holiday add/delete, rollback on quota overdraw, office rules before a future employee override, and completed attendance preservation. The production bundle still reports an existing large-chunk warning; the build succeeds. Live production authentication and Cloudflare deployment were not available for verification, and cross-device refresh was not tested in a signed-in production browser.
+Local TypeScript check, 73 automated tests, 18 smoke checks, and production build passed. Two additional in-memory route tests exercise backdating by 15 days, exact 10:00–18:30 office schedule, completed punch recalculation, GPS and timestamps preservation, later personal versions, previous days, approved leave and reviewed overtime, pending overtime synchronization, idempotent retries, persistence on reload and unrelated settings saves. The build's existing large-chunk warning remains nonfatal. This patch has not been deployed or tested against the live Cloudflare database. Large batch sizes and simultaneous multi-device writes have not been production-tested.

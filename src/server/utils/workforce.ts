@@ -46,9 +46,10 @@ export function parseWeeklyHolidays(value: unknown, fallback: string[] = ['Frida
 export interface EmployeeScheduleTimeline {
   versions: Array<EmployeeSchedule & {effectiveFrom:string; id:string}>;
   forDate(date: string): EmployeeSchedule;
+  effectiveFromFor(date: string): string | null;
 }
 
-function scheduleFromRow(row: Record<string, unknown>, weeklyField: string): EmployeeSchedule {
+export function scheduleFromRow(row: Record<string, unknown>, weeklyField: string): EmployeeSchedule {
   const start=String(row.work_start_time||'11:00');
   const end=String(row.work_end_time||'19:00');
   const startMinutes=hhmmMinutes(start);const endMinutes=hhmmMinutes(end);
@@ -63,6 +64,16 @@ function scheduleFromRow(row: Record<string, unknown>, weeklyField: string): Emp
   };
 }
 
+export function isCustomScheduleVersion(id:string):boolean {
+  return !id.startsWith('sch_base_')&&!id.startsWith('sch_global_');
+}
+
+export function sameEmployeeSchedule(a:EmployeeSchedule,b:EmployeeSchedule):boolean {
+  return a.workStartTime===b.workStartTime&&a.workEndTime===b.workEndTime&&
+    a.gracePeriodMinutes===b.gracePeriodMinutes&&a.scheduledDurationMinutes===b.scheduledDurationMinutes&&
+    a.halfDayHours===b.halfDayHours&&JSON.stringify([...a.weeklyHolidays].sort())===JSON.stringify([...b.weeklyHolidays].sort());
+}
+
 export async function getEmployeeScheduleTimeline(db: D1DatabaseLike, userId: string): Promise<EmployeeScheduleTimeline> {
   const [office,custom,history]=await Promise.all([
     db.prepare("SELECT work_start_time,work_end_time,grace_period_minutes,scheduled_duration_minutes,half_day_hours,weekly_holidays FROM office_settings WHERE id='default'")
@@ -72,16 +83,25 @@ export async function getEmployeeScheduleTimeline(db: D1DatabaseLike, userId: st
   ]);
   const officeSchedule=scheduleFromRow(office||{work_start_time:'11:00',work_end_time:'19:00',grace_period_minutes:15,scheduled_duration_minutes:480,half_day_hours:4,weekly_holidays:'["Friday","Saturday"]'},'weekly_holidays');
   const legacySchedule=custom?scheduleFromRow(custom,'weekly_holidays_json'):officeSchedule;
-  const historyRows=history.results||[];
+  const allRows=history.results||[];
+  // Once an explicit personal override starts, office copies must not supersede it.
+  const firstCustom=allRows.find(row=>isCustomScheduleVersion(String(row.id)));
+  const historyRows=allRows.filter(row=>!firstCustom||!String(row.id).startsWith('sch_global_')||String(row.effective_from)<String(firstCustom.effective_from));
+  const versions=historyRows.map(row=>({...scheduleFromRow(row,'weekly_holidays_json'),effectiveFrom:String(row.effective_from),id:String(row.id)}));
+  const selectedIndex=(date:string)=>{for(let i=versions.length-1;i>=0;i--)if(versions[i].effectiveFrom<=date)return i;return -1;};
   return {
-    versions:historyRows.map(row=>({...scheduleFromRow(row,'weekly_holidays_json'),effectiveFrom:String(row.effective_from),id:String(row.id)})),
+    versions,
     forDate(date:string):EmployeeSchedule{
-      let selected:Record<string,unknown>|null=null;
-      for(const row of historyRows){if(String(row.effective_from)<=date)selected=row;else break;}
-      if(selected)return scheduleFromRow(selected,'weekly_holidays_json');
-      // Once effective-dated history exists, future edits must not affect dates
-      // before the first effective date. Use the office baseline for those dates.
+      const selected=selectedIndex(date);
+      if(selected>=0)return scheduleFromRow(historyRows[selected],'weekly_holidays_json');
       return historyRows.length?officeSchedule:legacySchedule;
+    },
+    effectiveFromFor(date:string):string|null {
+      let i=selectedIndex(date);
+      if(i<0)return null;
+      // Adjacent versions with identical policy represent one continuous period.
+      while(i>0&&sameEmployeeSchedule(versions[i-1],versions[i]))i--;
+      return versions[i].effectiveFrom==='1970-01-01'?null:versions[i].effectiveFrom;
     }
   };
 }
@@ -125,6 +145,7 @@ export function calculateLeaveDetails(input: {
   excludeWeeklyHolidays: boolean;
   excludePublicHolidays: boolean;
   allowZero?: boolean;
+  policyForDate?: (date:string)=>{excludeWeeklyHolidays:boolean;excludePublicHolidays:boolean};
 }): { breakdown: DateBreakdown; chargeableDates: Array<{date:string;days:number}>; excludedDates: Array<{date:string;reason:string}> } {
   const { startDate, endDate, isHalfDay, weeklyHolidays, weeklyHolidaysForDate, holidays, excludeWeeklyHolidays, excludePublicHolidays } = input;
   if (!isValidDateString(startDate) || !isValidDateString(endDate) || endDate < startDate) {
@@ -138,18 +159,19 @@ export function calculateLeaveDetails(input: {
   const excludedDates: Array<{date:string;reason:string}> = [];
   for (const date of dates) {
     const dayWeeklyHolidays = weeklyHolidaysForDate ? weeklyHolidaysForDate(date) : weeklyHolidays;
+    const dayPolicy=input.policyForDate?.(date)??{excludeWeeklyHolidays,excludePublicHolidays};
     const weekdayOff = dayWeeklyHolidays.includes(getDhakaDayOfWeek(date));
     const holiday = holidays.find(h => date >= h.date && date <= String(h.end_date || h.date));
-    if (excludeWeeklyHolidays && weekdayOff) {
+    if (dayPolicy.excludeWeeklyHolidays && weekdayOff) {
       excludedDates.push({date,reason:'Weekly day off'});
       continue;
     }
-    if (excludePublicHolidays && holiday && Number(holiday.is_full_day ?? 1) === 1) {
+    if (dayPolicy.excludePublicHolidays && holiday && Number(holiday.is_full_day ?? 1) === 1) {
       excludedDates.push({date,reason:`Company holiday${holiday.name?`: ${holiday.name}`:''}`});
       continue;
     }
     const year = date.slice(0, 4);
-    const partialHolidayFactor = excludePublicHolidays && holiday && Number(holiday.is_full_day ?? 1) === 0 ? 0.5 : 1;
+    const partialHolidayFactor = dayPolicy.excludePublicHolidays && holiday && Number(holiday.is_full_day ?? 1) === 0 ? 0.5 : 1;
     const dayCharge = isHalfDay ? 0.5 : partialHolidayFactor;
     breakdown[year] = (breakdown[year] || 0) + dayCharge;
     chargeableDates.push({date,days:dayCharge});

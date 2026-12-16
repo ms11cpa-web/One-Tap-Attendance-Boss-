@@ -17,6 +17,8 @@ import {
   RefreshCw,
 } from 'lucide-react';
 
+const todayDhaka=()=>new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Dhaka',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
+
 export const SettingsView: React.FC = () => {
   const { user } = useAuth();
   const workforceRevision=useWorkforceRevision();
@@ -34,6 +36,9 @@ export const SettingsView: React.FC = () => {
   const [longitude, setLongitude] = useState(90.4078);
   const [permittedRadius, setPermittedRadius] = useState(300);
   const [maxAccuracy, setMaxAccuracy] = useState(100);
+  const [scheduleEffectiveDate,setScheduleEffectiveDate]=useState(todayDhaka);
+  const [activeEffectiveDate,setActiveEffectiveDate]=useState<string|null>(null);
+  const [recalculateAttendance,setRecalculateAttendance]=useState(true);
   const [workStartTime, setWorkStartTime] = useState('11:00');
   const [workEndTime, setWorkEndTime] = useState('19:00');
   const [gracePeriod, setGracePeriod] = useState(15);
@@ -71,6 +76,7 @@ export const SettingsView: React.FC = () => {
         setLongitude(sRes.settings.office_longitude);
         setPermittedRadius(sRes.settings.permitted_radius_meters);
         setMaxAccuracy(sRes.settings.max_gps_accuracy_meters);
+        setActiveEffectiveDate(sRes.settings.schedule_effective_from??null);
         setWorkStartTime(sRes.settings.work_start_time);
         setWorkEndTime(sRes.settings.work_end_time);
         setGracePeriod(sRes.settings.grace_period_minutes);
@@ -115,11 +121,16 @@ export const SettingsView: React.FC = () => {
   },[workforceRevision]);
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
+    if(!scheduleEffectiveDate||scheduleEffectiveDate>todayDhaka()){
+      setStatusMsg({type:'error',text:'Choose today or an earlier effective date for office working hours.'});return;
+    }
+    const backdated=scheduleEffectiveDate<todayDhaka();
+    if(backdated&&!window.confirm(`Apply this office schedule from ${scheduleEffectiveDate} through today? Later office-default versions in this period will be corrected; personal overrides and approved leave remain unchanged. ${recalculateAttendance?'Completed attendance metrics will be recalculated using original punches.':'Completed attendance metrics will remain unchanged.'}`))return;
     savingRef.current=true;setSaving(true);
     setStatusMsg(null);
 
     try {
-      const saved=await apiRequest<{recalculated_pending?:number}>('/api/settings', {
+      const saved=await apiRequest<{recalculated_pending?:number;recalculated_attendance?:number;skipped_attendance?:number;reviewed_overtime?:number;schedule_effective_from?:string|null}>('/api/settings', {
         method: 'PUT',
         body: JSON.stringify({
           company_name: companyName,
@@ -128,6 +139,8 @@ export const SettingsView: React.FC = () => {
           office_longitude: longitude,
           permitted_radius_meters: permittedRadius,
           max_gps_accuracy_meters: maxAccuracy,
+          schedule_effective_from:scheduleEffectiveDate,
+          recalculate_attendance:backdated&&recalculateAttendance,
           work_start_time: workStartTime,
           work_end_time: workEndTime,
           grace_period_minutes: gracePeriod,
@@ -143,9 +156,10 @@ export const SettingsView: React.FC = () => {
       });
 
       settingsDirty.current=false;
+      setScheduleEffectiveDate(todayDhaka());
       const refreshed=await fetchSettingsAndHolidays();
       const count=Number(saved.recalculated_pending??0);
-      setStatusMsg({ type: refreshed?'success':'error', text: `Office policies saved.${count? ` ${count} pending leave request(s) recalculated.`:''}${refreshed?'':' Refresh failed; reload before editing again.'}` });
+      setStatusMsg({type:refreshed?'success':'error',text:`Office policies saved.${saved.schedule_effective_from? ` Schedule effective from ${saved.schedule_effective_from}.`:''}${count? ` ${count} pending leave request(s) recalculated.`:''}${backdated&&recalculateAttendance? ` ${saved.recalculated_attendance??0} attendance record(s) recalculated.`:''}${saved.skipped_attendance? ` ${saved.skipped_attendance} incomplete or invalid attendance record(s) left unchanged.`:''}${saved.reviewed_overtime? ` Review ${saved.reviewed_overtime} previously reviewed overtime record(s); decisions were preserved.`:''}${refreshed?'':' Refresh failed; reload before editing again.'}`});
     } catch (err: unknown) {
       setStatusMsg({
         type: 'error',
@@ -365,6 +379,14 @@ export const SettingsView: React.FC = () => {
             <h2 className="text-sm font-bold text-slate-900">Working Hours & Lateness Calculation</h2>
           </div>
 
+          <div className="rounded-xl border border-teal-200 bg-teal-50 p-3 text-xs space-y-2">
+            <p className="font-semibold text-slate-800">Current office schedule{activeEffectiveDate?` · Effective from ${activeEffectiveDate}`:''}</p>
+            <label className="block font-semibold text-slate-700">Effective from
+              <input type="date" required min="1970-01-02" max={todayDhaka()} value={scheduleEffectiveDate} onChange={e=>setScheduleEffectiveDate(e.target.value)} className="mt-1 block w-full sm:w-56 px-3 py-2 rounded-xl border border-slate-200"/>
+            </label>
+            <p className="text-slate-600">Select an earlier date to correct office working hours, grace, weekly off days and half-day hours retrospectively. Other office policies take effect today. Personal employee overrides remain in force.</p>
+            {scheduleEffectiveDate&&scheduleEffectiveDate<todayDhaka()&&<label className="flex items-start gap-2 text-slate-800"><input type="checkbox" checked={recalculateAttendance} onChange={e=>setRecalculateAttendance(e.target.checked)} className="mt-0.5"/><span><strong>Recalculate completed attendance from original punches</strong><span className="block text-slate-600">Correct late, shortfall, status and calculated overtime. Original IN/OUT, GPS, approved leave and reviewed overtime are preserved.</span></span></label>}
+          </div>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
             <div>
               <label className="block font-semibold text-slate-700 mb-1">Office Start Time</label>

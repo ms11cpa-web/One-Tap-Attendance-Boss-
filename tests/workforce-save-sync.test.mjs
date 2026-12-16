@@ -138,3 +138,86 @@ test('office settings apply before a future personal override and update pending
  assert.equal((await request('GET','/api/attendance/today',{},'emp')).data.settings.work_start_time,'08:00');
  sqlite.close();
 });
+
+function insertCompleted(sqlite,id,user,date,start,end,extra=0){
+ const inStamp=Date.parse(date+'T'+start+':00+06:00'),outStamp=Date.parse(date+'T'+end+':00+06:00');
+ sqlite.prepare(`INSERT INTO attendance_records(id,user_id,attendance_date,in_time,out_time,in_timestamp,out_timestamp,in_latitude,out_latitude,in_verified,out_verified,total_duration_minutes,late_minutes,shortfall_minutes,extra_minutes,status,schedule_snapshot)
+ VALUES(?,?,?,?,?,?,?,?,?,1,1,?,0,0,?,'present',?)`).run(id,user,date,start,end,inStamp,outStamp,23.7,23.7,(outStamp-inStamp)/60000,extra,JSON.stringify({work_start_time:'11:00',work_end_time:'19:00',scheduled_duration_minutes:480,grace_period_minutes:15,half_day_hours:4}));
+ return sqlite.prepare('SELECT * FROM attendance_records WHERE id=?').get(id);
+}
+const savedOffice=async(request,fields={})=>{
+ const settings=(await request('GET','/api/settings')).data.settings;
+ return request('PUT','/api/settings',{...settings,...fields});
+};
+test('backdated office correction survives reload, recalculates completed punches without GPS/time changes, and leaves earlier and custom records unchanged',async()=>{
+ const {db,sqlite,request}=setup();
+ const {getEmployeeSchedule,getEmployeeScheduleTimeline}=await import('../src/server/utils/workforce.ts');
+ const from=offset(-15),priorDate=offset(-16),workDate=offset(-12),overtimeDate=offset(-10),reviewedDate=offset(-9),pendingDate=offset(-8);
+ const before=insertCompleted(sqlite,'prior','emp',priorDate,'10:20','18:20');
+ const original=insertCompleted(sqlite,'correct','emp',workDate,'10:20','18:20');
+ insertCompleted(sqlite,'newOT','emp',overtimeDate,'10:00','19:00');
+ insertCompleted(sqlite,'approvedOT','emp',reviewedDate,'10:00','19:20',20);
+ insertCompleted(sqlite,'pendingOT','emp',pendingDate,'10:00','19:10',10);
+ const addOT=(id,status,minutes,approved)=>sqlite.prepare(`INSERT INTO overtime_requests(id,user_id,attendance_record_id,attendance_date,requested_minutes,approved_minutes,status,submitted_at,created_at,updated_at)
+ VALUES(?,?,?,?,?,?,?,?,?,?)`).run('ot_'+id,'emp',id,id==='approvedOT'?reviewedDate:pendingDate,minutes,approved,status,1,1,1);
+ addOT('approvedOT','approved',20,20);addOT('pendingOT','pending',10,0);
+ const approvedOT=sqlite.prepare("SELECT * FROM overtime_requests WHERE id='ot_approvedOT'").get();
+ const own=await request('PUT','/api/employees/hr/leave-schedule',scheme(offset(-20),['Friday','Saturday'],'09:00','15:00'));
+ assert.equal(own.status,200,JSON.stringify(own.data));
+ const custom=insertCompleted(sqlite,'custom','hr',workDate,'09:15','15:00');
+ const approvedDate=workingDates(1)[0];
+ assert.equal((await saveQuota(request,approvedDate)).status,200);
+ assert.equal((await makeLeave(request,approvedDate)).status,201);
+ assert.equal((await request('PUT','/api/leaves/requests/'+find(sqlite,approvedDate).id+'/action',{status:'approved'})).status,200);
+ const approved=find(sqlite,approvedDate);
+ const initial=await savedOffice(request,{work_start_time:'10:00',work_end_time:'18:30',schedule_effective_from:today});
+ assert.equal(initial.status,200,JSON.stringify(initial.data));
+ assert.equal((await getEmployeeSchedule(db,'emp',workDate)).workStartTime,'11:00');
+ const corrected=await savedOffice(request,{schedule_effective_from:from,recalculate_attendance:true});
+ assert.equal(corrected.status,200,JSON.stringify(corrected.data));
+ assert.equal(corrected.data.recalculated_attendance,4);assert.equal(corrected.data.reviewed_overtime,1);
+ assert.equal(corrected.data.schedule_effective_from,from);
+ const result=sqlite.prepare("SELECT * FROM attendance_records WHERE id='correct'").get();
+ for(const key of ['in_timestamp','out_timestamp','in_time','out_time','in_latitude','out_latitude','in_verified','out_verified'])assert.equal(result[key],original[key]);
+ assert.equal(result.late_minutes,20);assert.equal(result.shortfall_minutes,30);assert.equal(result.extra_minutes,0);assert.equal(result.status,'late');
+ assert.equal(JSON.parse(result.schedule_snapshot).work_start_time,'10:00');
+ assert.equal(JSON.parse(result.schedule_snapshot).scheduled_duration_minutes,510);
+ assert.deepEqual(sqlite.prepare("SELECT * FROM attendance_records WHERE id='prior'").get(),before);
+ assert.deepEqual(sqlite.prepare("SELECT * FROM attendance_records WHERE id='custom'").get(),custom);
+ assert.deepEqual(find(sqlite,approvedDate),approved);
+ assert.deepEqual(sqlite.prepare("SELECT * FROM overtime_requests WHERE id='ot_approvedOT'").get(),approvedOT);
+ assert.equal(sqlite.prepare("SELECT requested_minutes FROM overtime_requests WHERE attendance_record_id='newOT'").get().requested_minutes,30);
+ assert.equal(sqlite.prepare("SELECT requested_minutes FROM overtime_requests WHERE attendance_record_id='pendingOT'").get().requested_minutes,40);
+ assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE action='RECALCULATE_ATTENDANCE_SCHEDULE'").get().n,4);
+ assert.equal((await getEmployeeSchedule(db,'emp',priorDate)).workStartTime,'11:00');
+ assert.equal((await getEmployeeSchedule(db,'emp',workDate)).workStartTime,'10:00');
+ assert.equal((await getEmployeeSchedule(db,'emp',today)).workEndTime,'18:30');
+ assert.equal((await getEmployeeScheduleTimeline(db,'emp')).effectiveFromFor(today),from);
+ const read=await request('GET','/api/settings');assert.equal(read.data.settings.schedule_effective_from,from);
+ const unchangedSave=await savedOffice(request,{schedule_effective_from:today,company_name:'New company name'});
+ assert.equal(unchangedSave.status,200,JSON.stringify(unchangedSave.data));assert.equal(unchangedSave.data.schedule_effective_from,from);
+ assert.equal((await request('GET','/api/settings')).data.settings.schedule_effective_from,from);
+ // Retrying the same correction does not recalculate already corrected punches.
+ const retry=await savedOffice(request,{schedule_effective_from:from,recalculate_attendance:true});
+ assert.equal(retry.status,200,JSON.stringify(retry.data));assert.equal(retry.data.recalculated_attendance,0);
+ sqlite.close();
+});
+test('backdated personal correction overrides later office defaults but preserves a distinct future personal version; HR cannot recalculate completed punches',async()=>{
+ const {db,sqlite,request}=setup();
+ const {getEmployeeSchedule}=await import('../src/server/utils/workforce.ts');
+ const from=offset(-12),date=offset(-10),future=offset(7);
+ insertCompleted(sqlite,'personal','emp',date,'10:20','18:20');
+ assert.equal((await savedOffice(request,{work_start_time:'12:00',work_end_time:'20:00'})).status,200);
+ assert.equal((await request('PUT',scheduleRoute,scheme(future,['Sunday'],'09:00','17:00'))).status,200);
+ const denied=await request('PUT',scheduleRoute,{...scheme(from,['Friday','Saturday'],'10:00','18:30'),recalculate_attendance:true},'hr');
+ assert.equal(denied.status,403);
+ const saved=await request('PUT',scheduleRoute,{...scheme(from,['Friday','Saturday'],'10:00','18:30'),recalculate_attendance:true});
+ assert.equal(saved.status,200,JSON.stringify(saved.data));
+ assert.equal(saved.data.recalculated_attendance,1);
+ assert.equal((await getEmployeeSchedule(db,'emp',date)).workStartTime,'10:00');
+ assert.equal((await getEmployeeSchedule(db,'emp',today)).workStartTime,'10:00');
+ assert.equal((await getEmployeeSchedule(db,'emp',future)).workStartTime,'09:00');
+ assert.equal(sqlite.prepare("SELECT late_minutes FROM attendance_records WHERE id='personal'").get().late_minutes,20);
+ assert.equal(sqlite.prepare("SELECT shortfall_minutes FROM attendance_records WHERE id='personal'").get().shortfall_minutes,30);
+ sqlite.close();
+});
