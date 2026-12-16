@@ -187,22 +187,31 @@ export async function generateBossExcelWorkbook(db: D1DatabaseLike, filters: Exp
     'Full Day':Number(h.is_full_day??1)===1?'Yes':'No — half day'}));
   XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(holRows),'Holiday Calendar');
 
-  // Employee-wise annual entitlement report, including unused/unpaid categories.
-  let balanceSql=`SELECT lb.*,lc.name AS category_name,lc.paid,lc.requires_balance,u.employee_id,u.name AS employee_name,u.team,
-    COALESCE((SELECT ee.annual_days FROM employee_leave_entitlements ee WHERE ee.user_id=lb.user_id AND ee.category_id=lb.category_id AND ee.effective_from_year<=lb.year ORDER BY ee.effective_from_year DESC LIMIT 1),lc.default_days_per_year) AS annual_entitlement_days
-    FROM leave_balances lb JOIN leave_categories lc ON lc.id=lb.category_id JOIN users u ON u.id=lb.user_id WHERE lb.year BETWEEN ? AND ?`;
+  // One authoritative annual allocation per employee/year, with category usage
+  // available separately. Apply the same employee/team scope to both sheets.
+  let balanceSql=`SELECT p.*,u.employee_id,u.name AS employee_name,u.team FROM employee_annual_leave_summary p
+    JOIN users u ON u.id=p.user_id WHERE p.year BETWEEN ? AND ?`;
   const balanceParams:unknown[]=[Number(startDate.slice(0,4)),Number(endDate.slice(0,4))];
-  if(filters.userId){balanceSql+=' AND lb.user_id=?';balanceParams.push(filters.userId);}
+  if(filters.userId){balanceSql+=' AND p.user_id=?';balanceParams.push(filters.userId);}
   if(filters.team){balanceSql+=' AND u.team=?';balanceParams.push(filters.team);}
-  balanceSql+=' ORDER BY u.employee_id,lb.year,lc.name';
+  balanceSql+=' ORDER BY u.employee_id,p.year';
   const balances=(await db.prepare(balanceSql).bind(...balanceParams).all<Record<string,unknown>>()).results||[];
   const balanceRows=balances.filter(r=>visibleIds.has(String(r.user_id))).map(r=>({
-    'Employee ID':r.employee_id,'Employee Name':r.employee_name,'Department':r.team,'Leave Year':r.year,'Leave Category':r.category_name,
-    'Paid':Number(r.paid)===1?'Yes':'No','Quota Required':Number(r.requires_balance)===1?'Yes':'No',
-    'Annual Entitlement':r.annual_entitlement_days,'Allocated Days (incl. carry-forward)':r.allocated_days,'Used Days':r.used_days,'Pending Days':r.pending_days,
-    'Remaining Days':Number(r.requires_balance)===1?Math.max(0,Number(r.allocated_days)-Number(r.used_days)-Number(r.pending_days)):'Unlimited',
+    'Employee ID':r.employee_id,'Employee Name':r.employee_name,'Department':r.team,'Leave Year':r.year,
+    'Total Allocated':r.allocated_days,'Paid Leave Taken':r.used_days,'Paid Leave Pending':r.pending_days,'Available':r.remaining_days,'Unpaid Leave Taken':r.unpaid_used_days,
   }));
   XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(balanceRows),'Leave Balances');
+
+  let usageSql=`SELECT lb.user_id,lb.year,lb.used_days,lb.pending_days,lc.name AS category_name,lc.requires_balance,u.employee_id,u.name AS employee_name,u.team
+    FROM leave_balances lb JOIN leave_categories lc ON lc.id=lb.category_id JOIN users u ON u.id=lb.user_id WHERE lb.year BETWEEN ? AND ?`;
+  const usageParams:unknown[]=[Number(startDate.slice(0,4)),Number(endDate.slice(0,4))];
+  if(filters.userId){usageSql+=' AND lb.user_id=?';usageParams.push(filters.userId);}
+  if(filters.team){usageSql+=' AND u.team=?';usageParams.push(filters.team);}
+  const usage=(await db.prepare(usageSql).bind(...usageParams).all<Record<string,unknown>>()).results||[];
+  XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(usage.filter(r=>visibleIds.has(String(r.user_id))).map(r=>({
+    'Employee ID':r.employee_id,'Employee Name':r.employee_name,'Department':r.team,'Leave Year':r.year,'Leave Category':r.category_name,
+    'Uses Shared Allowance':Number(r.requires_balance)===1?'Yes':'No','Taken':r.used_days,'Pending':r.pending_days,
+  }))),'Leave Category Usage');
 
   let ledgerSql=`SELECT lt.*,lc.name AS category_name,u.employee_id,u.name AS employee_name,u.team FROM leave_transactions lt
     JOIN leave_categories lc ON lc.id=lt.category_id JOIN users u ON u.id=lt.user_id WHERE lt.year BETWEEN ? AND ?`;

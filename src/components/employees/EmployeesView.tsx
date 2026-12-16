@@ -321,6 +321,7 @@ export const EmployeesView: React.FC = () => {
                   <th className="py-3.5 px-4">Role</th>
                   <th className="py-3.5 px-4">Joining Date</th>
                   <th className="py-3.5 px-4">Status</th>
+                  {canManage && <th className="py-3.5 px-4">Annual leave</th>}
                   {canManage && <th className="py-3.5 px-4 text-right">Actions</th>}
                 </tr>
               </thead>
@@ -362,6 +363,10 @@ export const EmployeesView: React.FC = () => {
                       </span>
                     </td>
 
+                    {canManage && <td className="py-3.5 px-4 whitespace-nowrap">
+                      <button onClick={()=>setManagingLeaveEmployee(emp)} className="text-left text-teal-700 hover:underline" title="View or set total annual leave">
+                        {emp.annual_leave_allocated==null?'Set allowance':<><strong>{Number(Number(emp.annual_leave_remaining??0).toFixed(2))} / {Number(Number(emp.annual_leave_allocated).toFixed(2))} days left</strong><p className="text-[10px] text-slate-500">{Number(emp.annual_leave_used??0)} taken · {Number(emp.annual_leave_pending??0)} pending</p></>}
+                      </button></td>}
                     {canManage && (
                       <td className="py-3.5 px-4 text-right whitespace-nowrap">
                         <div className="flex items-center justify-end gap-1.5">

@@ -233,6 +233,34 @@ export async function ensureLeaveBalances(db: D1DatabaseLike, userId: string, ye
       }
     }
   }
+  // Existing employee/year pools are initialized once by migration or by this
+  // function. The explicit employee policy is never prorated; default policy
+  // still honours the organization's existing optional new-joiner setting.
+  const existingPool=await db.prepare('SELECT 1 FROM employee_annual_leave_pools WHERE user_id=? AND year=?').bind(userId,year).first();
+  if(!existingPool){
+    const [override, previousPool]=await Promise.all([
+      db.prepare('SELECT annual_days FROM employee_annual_leave_policy WHERE user_id=? AND effective_from_year<=? ORDER BY effective_from_year DESC LIMIT 1')
+        .bind(userId,year).first<{annual_days:number}>(),
+      db.prepare('SELECT remaining_days FROM employee_annual_leave_summary WHERE user_id=? AND year=?').bind(userId,year-1).first<{remaining_days:number}>(),
+    ]);
+    let base=override ? Number(override.annual_days) : categories.reduce((sum,c)=>sum+(Number(c.requires_balance)===1?(annualOverrides.get(String(c.id))??finiteNumber(c.default_days_per_year,0)):0),0);
+    if(joiningDate&&joiningDate>`${year}-12-31`)base=0;
+    else if(!override&&Number(settings?.prorate_new_joiners??1)===1)base=calculateProratedEntitlement(base,joiningDate,year);
+    const limit=finiteNumber(settings?.carry_forward_limit,0);
+    const remaining=Number(previousPool?.remaining_days??0);
+    const carry=Number(settings?.carry_forward_enabled??0)===1?(limit>0?Math.min(remaining,limit):remaining):0;
+    await db.prepare('INSERT OR IGNORE INTO employee_annual_leave_pools(user_id,year,allocated_days) VALUES(?,?,?)')
+      .bind(userId,year,Math.round((base+carry)*100)/100).run();
+  }
+}
+
+export interface AnnualLeaveSummary {
+  allocated_days:number; used_days:number; pending_days:number; remaining_days:number; unpaid_used_days:number;
+}
+export async function getAnnualLeaveSummary(db:D1DatabaseLike,userId:string,year:number):Promise<AnnualLeaveSummary>{
+  const row=await db.prepare('SELECT allocated_days,used_days,pending_days,remaining_days,unpaid_used_days FROM employee_annual_leave_summary WHERE user_id=? AND year=?')
+    .bind(userId,year).first<AnnualLeaveSummary>();
+  return row??{allocated_days:0,used_days:0,pending_days:0,remaining_days:0,unpaid_used_days:0};
 }
 
 export async function getLeavePolicy(db: D1DatabaseLike): Promise<{ excludeWeeklyHolidays: boolean; excludePublicHolidays: boolean }> {

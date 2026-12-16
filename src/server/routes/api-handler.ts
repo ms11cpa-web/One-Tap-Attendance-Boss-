@@ -15,7 +15,7 @@ import { verifyLocationGeofence } from '../utils/geo.ts';
 import { generateBossExcelWorkbook } from '../reports/excel.ts';
 import { closePreviousOpenShifts } from '../utils/attendance-rollover.ts';
 import { applyManualAttendanceUpdate, validateAttendanceAdjustment, type ManualAttendanceInput } from '../utils/manual-attendance.ts';
-import { calculateLeaveBreakdown, calculateLeaveDetails, calculateProratedEntitlement, ensureLeaveBalances, getEmployeeSchedule, getHolidaysInRange, getLeavePolicy, isValidDateString, parseDaysByYear, parseWeeklyHolidays, getEmployeeScheduleTimeline, getHalfDaySchedule, type DateBreakdown } from '../utils/workforce.ts';
+import { calculateLeaveBreakdown, calculateLeaveDetails, ensureLeaveBalances, getAnnualLeaveSummary, getEmployeeSchedule, getHolidaysInRange, getLeavePolicy, isValidDateString, parseDaysByYear, parseWeeklyHolidays, getEmployeeScheduleTimeline, getHalfDaySchedule, type DateBreakdown } from '../utils/workforce.ts';
 
 export const REMEMBER_IDLE_MS = 20 * 24 * 60 * 60 * 1000;
 export const SHORT_SESSION_MS = 12 * 60 * 60 * 1000;
@@ -986,6 +986,7 @@ export async function handleApiRequest(
     // Ensure the current year's balances exist before showing them. This also
     // makes the first January visit initialize balances for existing employees.
     await ensureLeaveBalances(db,user.id,Number(todayDateStr.slice(0,4)),user.joining_date);
+    const annualLeave=await getAnnualLeaveSummary(db,user.id,Number(todayDateStr.slice(0,4)));
     // Leave balances for current user
     const leaveBalances = (await db
       .prepare(`
@@ -1073,7 +1074,7 @@ export async function handleApiRequest(
           remoteDays: personalRemoteDays,
           lateDays: personalLateDays,
           totalMinutes: personalMinutes,
-          leaveBalances,
+          leaveBalances, annualLeave,
         },
         company: companySummary,
       },
@@ -1256,7 +1257,7 @@ export async function handleApiRequest(
       COALESCE(lb.used_days,0) AS used_days,COALESCE(lb.pending_days,0) AS pending_days
       FROM leave_categories lc LEFT JOIN leave_balances lb ON lb.category_id=lc.id AND lb.user_id=? AND lb.year=? ORDER BY lc.name`)
       .bind(year,targetUserId,year).all();
-    return { status: 200, data: { year, balances: list.results || [] } };
+    return { status: 200, data: { year, balances: list.results || [], annualLeave:await getAnnualLeaveSummary(db,targetUserId,year) } };
   }
 
   if (urlPath === '/api/leaves/estimate' && normalizedMethod === 'POST') {
@@ -1339,11 +1340,10 @@ export async function handleApiRequest(
       const year = Number(yearText);
       await ensureLeaveBalances(db,user.id,year,employee.joining_date);
       if (Number(category.requires_balance ?? 1) === 1) {
-        const balance = await db.prepare('SELECT allocated_days,used_days,pending_days FROM leave_balances WHERE user_id=? AND category_id=? AND year=?')
-          .bind(user.id,categoryId,year).first<{allocated_days:number;used_days:number;pending_days:number}>();
+        const balance=await getAnnualLeaveSummary(db,user.id,year);
         const remaining = Number(balance?.allocated_days||0)-Number(balance?.used_days||0)-Number(balance?.pending_days||0);
         if (!balance || days > remaining + 0.0001)
-          return { status: 400, data: { error: `Insufficient ${String(category.name)} balance for ${year}. Available: ${Math.max(0,remaining)} days; requested: ${days} days.` } };
+          return { status: 400, data: { error: `Insufficient total annual leave balance for ${year}. Available: ${Math.max(0,remaining)} days; requested: ${days} days.` } };
       }
     }
 
@@ -1748,8 +1748,10 @@ export async function handleApiRequest(
   // EMPLOYEES MANAGEMENT
   // -------------------------------------------------------------
   if (urlPath === '/api/employees' && normalizedMethod === 'GET') {
-    let sql = 'SELECT id, employee_id, name, email, phone, role, team, designation, manager_id, status, joining_date, employment_end_date, created_at FROM users WHERE 1=1';
-    const params: unknown[] = [];
+    let sql = `SELECT id, employee_id, name, email, phone, role, team, designation, manager_id, status, joining_date, employment_end_date, created_at,
+      pool.allocated_days AS annual_leave_allocated,pool.used_days AS annual_leave_used,pool.pending_days AS annual_leave_pending,pool.remaining_days AS annual_leave_remaining
+      FROM users LEFT JOIN employee_annual_leave_summary pool ON pool.user_id=users.id AND pool.year=? WHERE 1=1`;
+    const params: unknown[] = [Number(getDhakaDateString().slice(0,4))];
 
     if (user.role === 'employee') {
       sql += ' AND id = ?'; params.push(user.id);
@@ -1774,7 +1776,7 @@ export async function handleApiRequest(
     }
 
     sql += ' ORDER BY employee_id ASC';
-    const list = await db.prepare(sql).bind(...params).all<Record<string, unknown>>();
+    const list = await db.prepare(sql).bind(...params).all<Record<string,unknown>>();
 
     const employees = user.role === 'super_admin' || user.role === 'hr_admin' ? (list.results || []) :
       (list.results || []).map(({ email, phone, ...safe }) => safe);
@@ -1883,7 +1885,11 @@ export async function handleApiRequest(
         WHERE lt.user_id=? AND lt.year=? ORDER BY lt.created_at DESC LIMIT 100`).bind(targetId,year).all(),
       getEmployeeSchedule(db,targetId),getLeavePolicy(db),
     ]);
-    return {status:200,data:{employee:target,year,balances:balances.results||[],history:history.results||[],transactions:transactions.results||[],schedule:{...schedule,effectiveFrom:getDhakaDateString()},policy}};
+    const [annualLeave, allowanceChanges]=await Promise.all([
+      getAnnualLeaveSummary(db,targetId,year),
+      db.prepare('SELECT id,previous_days,allocated_days,reason,updated_at FROM employee_annual_leave_changes WHERE user_id=? AND year=? ORDER BY updated_at DESC LIMIT 100').bind(targetId,year).all(),
+    ]);
+    return {status:200,data:{employee:target,year,annualLeave,allowanceChanges:allowanceChanges.results||[],balances:balances.results||[],history:history.results||[],transactions:transactions.results||[],schedule:{...schedule,effectiveFrom:getDhakaDateString()},policy}};
   }
 
   const leaveEntitlementMatch=urlPath.match(/^\/api\/employees\/([^/]+)\/leave-entitlements$/);
@@ -1893,90 +1899,47 @@ export async function handleApiRequest(
     if(targetId===user.id)return {status:403,data:{error:'An administrator cannot change their own leave entitlement. Another HR Admin or Super Admin must make the change.'}};
     const target=await db.prepare('SELECT id,joining_date FROM users WHERE id=?').bind(targetId).first<{id:string;joining_date:string}>();
     if(!target)return {status:404,data:{error:'Employee not found.'}};
-    const categoryId=String(body.category_id||'');
-    const year=Number(body.year||getDhakaDateString().slice(0,4));
-    const annualDays=Number(body.annual_days);
-    const reason=String(body.reason||'').trim().slice(0,500);
-    if(!categoryId||!Number.isInteger(year)||year<2000||year>2100||!Number.isFinite(annualDays)||annualDays<0||annualDays>366||reason.length<5)
-      return {status:400,data:{error:'Enter a valid leave category, year, annual allowance between 0 and 366 days, and a reason of at least 5 characters.'}};
-    const category=await db.prepare('SELECT id,default_days_per_year,requires_balance FROM leave_categories WHERE id=?').bind(categoryId)
-      .first<{id:string;default_days_per_year:number;requires_balance:number}>();
-    if(!category)return {status:404,data:{error:'Leave category not found.'}};
-    if(Number(category.requires_balance)!==1)return {status:400,data:{error:'This leave category has no annual quota. Track usage through leave records instead.'}};
+    if(body.category_id)return {status:409,data:{error:'Leave categories share one annual allowance. Refresh the application and edit the total allowance.'}};
+    const currentYear=Number(getDhakaDateString().slice(0,4));
+    const year=Number(body.year??currentYear), annualDays=Number(body.annual_days);
+    const reason=String(body.reason||'Annual allowance updated by administrator').trim().slice(0,500)||'Annual allowance updated by administrator';
+    if(body.annual_days===null||body.annual_days===undefined||String(body.annual_days).trim()===''||!Number.isInteger(year)||year<currentYear||year>2100||!Number.isFinite(annualDays)||annualDays<0||annualDays>366||!Number.isInteger(annualDays*2))
+      return {status:400,data:{error:'Enter a valid current or future year and a total allowance from 0 to 366 days, in half-day increments.'}};
+    if(target.joining_date>`${year}-12-31`)return {status:400,data:{error:'The employee has not joined in the selected year.'}};
     await ensureLeaveBalances(db,targetId,year,target.joining_date);
-    const [balance,previousOverride,previousBalance,settings,futureBalances,futureOverrides,allocationAdjustmentRows]=await Promise.all([
-      db.prepare('SELECT * FROM leave_balances WHERE user_id=? AND category_id=? AND year=?').bind(targetId,categoryId,year).first<Record<string,unknown>>(),
-      db.prepare('SELECT effective_from_year,annual_days FROM employee_leave_entitlements WHERE user_id=? AND category_id=? AND effective_from_year<=? ORDER BY effective_from_year DESC LIMIT 1')
-        .bind(targetId,categoryId,year).first<{effective_from_year:number;annual_days:number}>(),
-      db.prepare('SELECT allocated_days,used_days,pending_days FROM leave_balances WHERE user_id=? AND category_id=? AND year=?')
-        .bind(targetId,categoryId,year-1).first<{allocated_days:number;used_days:number;pending_days:number}>(),
-      db.prepare("SELECT carry_forward_enabled,carry_forward_limit,prorate_new_joiners FROM office_settings WHERE id='default'")
-        .first<{carry_forward_enabled:number;carry_forward_limit:number;prorate_new_joiners:number}>(),
-      db.prepare('SELECT * FROM leave_balances WHERE user_id=? AND category_id=? AND year>? ORDER BY year ASC')
-        .bind(targetId,categoryId,year).all<Record<string,unknown>>(),
-      db.prepare('SELECT effective_from_year,annual_days FROM employee_leave_entitlements WHERE user_id=? AND category_id=? AND effective_from_year>? ORDER BY effective_from_year ASC')
-        .bind(targetId,categoryId,year).all<{effective_from_year:number;annual_days:number}>(),
-      db.prepare(`SELECT year,SUM(days_delta) AS days_delta FROM leave_transactions WHERE user_id=? AND category_id=?
-        AND transaction_type='adjustment' AND reference_id LIKE 'adjustment:allocation:%' GROUP BY year`)
-        .bind(targetId,categoryId).all<{year:number;days_delta:number}>(),
+    const [poolRows,nextOverride,settings]=await Promise.all([
+      db.prepare('SELECT * FROM employee_annual_leave_summary WHERE user_id=? AND year>=? ORDER BY year').bind(targetId,year)
+        .all<{year:number;allocated_days:number;used_days:number;pending_days:number}>(),
+      db.prepare('SELECT MIN(effective_from_year) AS year FROM employee_annual_leave_policy WHERE user_id=? AND effective_from_year>?').bind(targetId,year).first<{year:number|null}>(),
+      db.prepare("SELECT carry_forward_enabled,carry_forward_limit FROM office_settings WHERE id='default'").first<{carry_forward_enabled:number;carry_forward_limit:number}>(),
     ]);
-    if(!balance)return {status:500,data:{error:'Leave balance could not be initialized.'}};
-    const newOverrides=[...(previousOverride?[previousOverride]:[]),{effective_from_year:year,annual_days:annualDays},...(futureOverrides.results||[])];
-    const annualFor=(targetYear:number)=>{
-      let value=Number(category.default_days_per_year),effective=0;
-      for(const item of newOverrides){if(Number(item.effective_from_year)<=targetYear&&Number(item.effective_from_year)>=effective){value=Number(item.annual_days);effective=Number(item.effective_from_year);}}
-      return value;
-    };
-    const allocationAdjustments=new Map((allocationAdjustmentRows.results||[]).map(row=>[Number(row.year),Number(row.days_delta)||0]));
-    const prorate=Number(settings?.prorate_new_joiners??1)===1;
-    const annualBase=(value:number,targetYear:number)=>prorate?calculateProratedEntitlement(value,target.joining_date,targetYear):
-      (target.joining_date>`${targetYear}-12-31`?0:value);
-    const carryFor=(previous:Record<string,unknown>|null)=>{
-      if(!previous||Number(settings?.carry_forward_enabled??0)!==1)return 0;
-      const remaining=Math.max(0,Number(previous.allocated_days)-Number(previous.used_days)-Number(previous.pending_days));
-      const limit=Number(settings?.carry_forward_limit??0);
-      return limit>0?Math.min(remaining,limit):remaining;
-    };
-    const oldAnnual=Number(previousOverride?.annual_days??category.default_days_per_year);
-    const currentCarry=carryFor(previousBalance||null);
-    const manualAllocationDelta=allocationAdjustments.get(year)||0;
-    const nextAllocated=Math.max(0,annualBase(annualDays,year)+currentCarry+manualAllocationDelta);
-    if(nextAllocated+0.0001<Number(balance.used_days)+Number(balance.pending_days))
-      return {status:409,data:{error:'The new annual entitlement plus carry-forward cannot be lower than leave already used and pending.'}};
-    const now=Date.now();const statements=[db.prepare(`INSERT INTO employee_leave_entitlements(user_id,category_id,effective_from_year,annual_days,reason,updated_by,updated_at)
-      VALUES(?,?,?,?,?,?,?) ON CONFLICT(user_id,category_id,effective_from_year) DO UPDATE SET annual_days=excluded.annual_days,reason=excluded.reason,updated_by=excluded.updated_by,updated_at=excluded.updated_at`)
-      .bind(targetId,categoryId,year,annualDays,reason,user.id,now),
-      db.prepare('UPDATE leave_balances SET allocated_days=? WHERE id=?').bind(nextAllocated,balance.id)];
-    const futureAdjustments:Array<{year:number;annualDays:number;allocatedDays:number;delta:number}>=[];
-    const addAllocationLedger=(ledgerYear:number,delta:number,ledgerReason:string)=>{
-      if(Math.abs(delta)>0.0001)statements.push(db.prepare(`INSERT INTO leave_transactions(id,user_id,category_id,year,transaction_type,days_delta,reference_id,reason,created_by,created_at)
-        VALUES(?,?,?,?, 'allocation', ?, ?, ?, ?, ?)`)
-        .bind('ltx_'+crypto.randomUUID(),targetId,categoryId,ledgerYear,delta,`entitlement:${year}:${ledgerYear}:${crypto.randomUUID()}`,ledgerReason,user.id,now));
-    };
-    addAllocationLedger(year,nextAllocated-Number(balance.allocated_days),reason);
-    let newPrevious:Record<string,unknown>|null={allocated_days:nextAllocated,used_days:balance.used_days,pending_days:balance.pending_days};
-    let previousYear=year;
-    for(const future of futureBalances.results||[]){
-      const futureYear=Number(future.year);
-      if(futureYear!==previousYear+1)newPrevious=null;
-      const newAnnualFuture=annualFor(futureYear);
-      const newFutureCarry=carryFor(newPrevious);
-      const futureManualDelta=allocationAdjustments.get(futureYear)||0;
-      const futureAllocated=Math.max(0,annualBase(newAnnualFuture,futureYear)+newFutureCarry+futureManualDelta);
-      if(futureAllocated+0.0001<Number(future.used_days)+Number(future.pending_days))
-        return {status:409,data:{error:`The entitlement change would overdraw the ${futureYear} leave balance. Adjust the future-year leave or entitlement first.`}};
-      const futureDelta=futureAllocated-Number(future.allocated_days);
-      if(Math.abs(futureDelta)>0.0001){
-        statements.push(db.prepare('UPDATE leave_balances SET allocated_days=? WHERE id=?').bind(futureAllocated,future.id));
-        addAllocationLedger(futureYear,futureDelta,`Inherited entitlement change effective ${year}: ${reason}`);
+    const affected=(poolRows.results||[]).filter(p=>!nextOverride?.year||p.year<nextOverride.year);
+    if(!affected.length)return {status:409,data:{error:'Could not initialize the annual leave balance.'}};
+    const computed=new Map<number,{allocation:number;remaining:number}>();
+    for(const p of affected){
+      let carry=0;
+      if(p.year>year&&Number(settings?.carry_forward_enabled??0)===1){
+        const previous=computed.get(p.year-1)?.remaining??(await getAnnualLeaveSummary(db,targetId,p.year-1)).remaining_days;
+        const limit=Number(settings?.carry_forward_limit??0);
+        carry=limit>0?Math.min(previous,limit):previous;
       }
-      futureAdjustments.push({year:futureYear,annualDays:newAnnualFuture,allocatedDays:futureAllocated,delta:futureDelta});
-      newPrevious={...future,allocated_days:futureAllocated};previousYear=futureYear;
+      const allocation=Math.round((annualDays+carry)*100)/100;
+      const committed=Number(p.used_days)+Number(p.pending_days);
+      if(allocation+0.0001<committed)return {status:409,data:{error:`The allowance for ${p.year} cannot be lower than paid leave already taken and pending (${committed} days).`}};
+      computed.set(p.year,{allocation,remaining:Math.max(0,allocation-committed)});
     }
-    try{await db.batch(statements);}catch(error){return {status:409,data:{error:error instanceof Error?error.message:'Entitlement changed concurrently. Refresh and retry.'}};}
-    await logAudit(db,user,'SET_LEAVE_ENTITLEMENT','leave_balance',String(balance.id),{targetId,categoryId,year,previousAnnual:oldAnnual,annualDays,previousAllocated:Number(balance.allocated_days),allocated:nextAllocated,delta:nextAllocated-Number(balance.allocated_days),futureAdjustments,reason},context.ip);
-    return {status:200,data:{success:true,annual_days:annualDays,allocated_days:nextAllocated,future_adjustments:futureAdjustments}};
-
+    const now=Date.now();
+    const statements=[db.prepare(`INSERT INTO employee_annual_leave_policy(user_id,effective_from_year,annual_days,reason,updated_by,updated_at)
+      VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,effective_from_year) DO UPDATE SET annual_days=excluded.annual_days,reason=excluded.reason,updated_by=excluded.updated_by,updated_at=excluded.updated_at`).bind(targetId,year,annualDays,reason,user.id,now)];
+    for(const p of affected){
+      const allocation=computed.get(p.year)!.allocation;
+      statements.push(db.prepare('UPDATE employee_annual_leave_pools SET allocated_days=? WHERE user_id=? AND year=?').bind(allocation,targetId,p.year));
+      statements.push(db.prepare(`INSERT INTO employee_annual_leave_changes(id,user_id,year,previous_days,allocated_days,reason,updated_by,updated_at)
+        VALUES(?,?,?,?,?,?,?,?)`).bind(crypto.randomUUID(),targetId,p.year,p.allocated_days,allocation,reason,user.id,now));
+    }
+    try{await db.batch(statements);}catch(error){return {status:409,data:{error:error instanceof Error?error.message:'Allowance changed concurrently. Refresh and retry.'}};}
+    await logAudit(db,user,'SET_LEAVE_ENTITLEMENT','employee_annual_leave',targetId,{year,annualDays,reason,affectedYears:affected.map(p=>p.year)},context.ip);
+    return {status:200,data:{success:true,annual_days:annualDays,annualLeave:await getAnnualLeaveSummary(db,targetId,year)}};
   }
 
   const leaveAdjustmentMatch=urlPath.match(/^\/api\/employees\/([^/]+)\/leave-adjustments$/);
@@ -1986,20 +1949,20 @@ export async function handleApiRequest(
     if(!target)return {status:404,data:{error:'Employee not found.'}};
     const categoryId=String(body.category_id||'');const year=Number(body.year||getDhakaDateString().slice(0,4));
     const days=Number(body.days);const type=String(body.adjustment_type||'');const reason=String(body.reason||'').trim().slice(0,500);
-    if(!categoryId||!Number.isInteger(year)||year<2000||year>2100||!Number.isFinite(days)||days===0||Math.abs(days)>366||!['allocation','usage'].includes(type)||reason.length<3)
-      return {status:400,data:{error:'Provide a valid category, year, non-zero adjustment, adjustment type and reason.'}};
+    if(!categoryId||!Number.isInteger(year)||year<2000||year>2100||!Number.isFinite(days)||days===0||Math.abs(days)>366||type!=='usage'||reason.length<3)
+      return {status:400,data:{error:'Provide a valid category, year, non-zero usage adjustment and reason. Change the total allowance from Balances.'}};
     await ensureLeaveBalances(db,targetId,year,target.joining_date);
     const balance=await db.prepare('SELECT * FROM leave_balances WHERE user_id=? AND category_id=? AND year=?').bind(targetId,categoryId,year)
       .first<Record<string,unknown>>();
     if(!balance)return {status:404,data:{error:'Leave balance not found.'}};
     const category=await db.prepare('SELECT requires_balance FROM leave_categories WHERE id=?').bind(categoryId).first<{requires_balance:number}>();
     if(!category)return {status:404,data:{error:'Leave category not found.'}};
-    if(Number(category.requires_balance)!==1&&type==='allocation')return {status:400,data:{error:'This leave category does not use an allocated quota.'}};
-    const nextAllocated=Number(balance.allocated_days)+(type==='allocation'?days:0);
-    const nextUsed=Number(balance.used_days)+(type==='usage'?days:0);
-    if(nextAllocated<0||nextUsed<0)return {status:400,data:{error:'Adjustment cannot make the allowance or used leave negative.'}};
-    if(Number(category.requires_balance)===1&&nextAllocated+0.0001<nextUsed+Number(balance.pending_days))
-      return {status:409,data:{error:'Adjustment would exceed the employee’s available leave entitlement.'}};
+    const nextAllocated=Number(balance.allocated_days);
+    const nextUsed=Number(balance.used_days)+days;
+    if(nextUsed<0)return {status:400,data:{error:'Adjustment cannot make used leave negative.'}};
+    const pool=await getAnnualLeaveSummary(db,targetId,year);
+    if(Number(category.requires_balance)===1&&days>0&&days>pool.remaining_days+0.0001)
+      return {status:409,data:{error:'Adjustment would exceed the employee’s total available annual leave.'}};
     const now=Date.now();const ref=`adjustment:${type}:${crypto.randomUUID()}`;
     try{await db.batch([
       db.prepare('UPDATE leave_balances SET allocated_days=?,used_days=? WHERE id=?').bind(nextAllocated,nextUsed,balance.id),
@@ -2054,10 +2017,9 @@ export async function handleApiRequest(
     for(const [yearText,days] of Object.entries(breakdown)){
       const year=Number(yearText);await ensureLeaveBalances(db,targetId,year,String(employee.joining_date));
       if(Number(category.requires_balance??1)===1){
-        const balance=await db.prepare('SELECT allocated_days,used_days,pending_days FROM leave_balances WHERE user_id=? AND category_id=? AND year=?')
-          .bind(targetId,categoryId,year).first<Record<string,unknown>>();
+        const balance=await getAnnualLeaveSummary(db,targetId,year);
         const remaining=Number(balance?.allocated_days||0)-Number(balance?.used_days||0)-Number(balance?.pending_days||0);
-        if(!balance||days>remaining+0.0001)return {status:409,data:{error:`Insufficient ${String(category.name)} balance for ${year}. Adjust entitlement or record this as unpaid leave.`}};
+        if(!balance||days>remaining+0.0001)return {status:409,data:{error:`Insufficient total annual leave balance for ${year}. Adjust entitlement or record this as unpaid leave.`}};
       }
     }
     const id='lvr_'+crypto.randomUUID();const token=crypto.randomUUID();const now=Date.now();
@@ -2145,6 +2107,7 @@ export async function handleApiRequest(
       (SELECT COUNT(*) FROM leave_transactions WHERE created_by=?) AS leave_transaction_audit,
       (SELECT COUNT(*) FROM leave_transactions WHERE user_id=? AND transaction_type<>'allocation') AS employee_leave_ledger,
       (SELECT COUNT(*) FROM employee_leave_entitlements WHERE user_id=?) AS employee_leave_entitlements,
+      (SELECT COUNT(*) FROM employee_annual_leave_changes WHERE user_id=? OR updated_by=?) AS annual_leave_audit,
       (SELECT COUNT(*) FROM employee_work_schedules WHERE user_id=?) AS employee_schedule_records,
       (SELECT COUNT(*) FROM employee_work_schedule_history WHERE user_id=?) AS employee_schedule_history_records,
       (SELECT COUNT(*) FROM employee_work_schedules WHERE updated_by=?) AS employee_schedule_audit,
@@ -2173,7 +2136,7 @@ export async function handleApiRequest(
       (SELECT COUNT(*) FROM amb_notifications WHERE owner_type='manager' AND owner_id=?) AS manager_notifications,
       (SELECT COUNT(*) FROM amb_push_subscriptions WHERE owner_type='manager' AND owner_id=?) AS manager_push_subscriptions,
       (SELECT COUNT(*) FROM audit_logs WHERE user_id=?) AS audit_history`;
-    const blockers = await db.prepare(blockerQuery).bind(...Array(41).fill(target.id)).first<Record<string, number>>();
+    const blockers = await db.prepare(blockerQuery).bind(...Array(43).fill(target.id)).first<Record<string, number>>();
     if (blockers && Object.values(blockers).some(x => Number(x) > 0)) {
       return { status: 409, data: { error: 'Employee has records or references in attendance, leave, CRM, Campus Hub, notifications or audit history. Deactivate instead to preserve history.', blockers } };
     }
@@ -2188,6 +2151,7 @@ export async function handleApiRequest(
       AND NOT EXISTS(SELECT 1 FROM leave_transactions WHERE created_by=?)
       AND NOT EXISTS(SELECT 1 FROM leave_transactions WHERE user_id=? AND transaction_type<>'allocation')
       AND NOT EXISTS(SELECT 1 FROM employee_leave_entitlements WHERE user_id=?)
+      AND NOT EXISTS(SELECT 1 FROM employee_annual_leave_changes WHERE user_id=? OR updated_by=?)
       AND NOT EXISTS(SELECT 1 FROM employee_work_schedules WHERE user_id=?)
       AND NOT EXISTS(SELECT 1 FROM employee_work_schedule_history WHERE user_id=?)
       AND NOT EXISTS(SELECT 1 FROM employee_work_schedules WHERE updated_by=?)
@@ -2216,7 +2180,7 @@ export async function handleApiRequest(
       AND NOT EXISTS(SELECT 1 FROM amb_notifications WHERE owner_type='manager' AND owner_id=?)
       AND NOT EXISTS(SELECT 1 FROM amb_push_subscriptions WHERE owner_type='manager' AND owner_id=?)
       AND NOT EXISTS(SELECT 1 FROM audit_logs WHERE user_id=?)`;
-    const result = await db.prepare(deleteSql).bind(...Array(42).fill(target.id)).run();
+    const result = await db.prepare(deleteSql).bind(...Array(44).fill(target.id)).run();
 
     if (result.meta?.changes !== undefined && Number(result.meta.changes) !== 1) {
       return { status: 409, data: { error: 'Employee data changed. Please refresh and try again.' } };

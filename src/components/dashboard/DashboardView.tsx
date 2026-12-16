@@ -27,6 +27,7 @@ interface DashboardData {
     remoteDays: number;
     lateDays: number;
     totalMinutes: number;
+    annualLeave: {allocated_days:number;used_days:number;pending_days:number;remaining_days:number};
     leaveBalances: Array<{
       name: string;
       allocated_days: number;
@@ -317,11 +318,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
 
         {/* Leave Balances Quota Pills */}
-        {personal?.leaveBalances && personal.leaveBalances.length > 0 && (
+        {personal?.annualLeave && (
           <div className="pt-2">
             <div className="flex items-center justify-between mb-2">
               <span className="text-xs font-bold text-slate-700 uppercase tracking-wider">
-                Leave Allowances ({new Intl.DateTimeFormat('en-US',{year:'numeric',timeZone:'Asia/Dhaka'}).format(new Date())})
+                Annual Leave ({new Intl.DateTimeFormat('en-US',{year:'numeric',timeZone:'Asia/Dhaka'}).format(new Date())})
               </span>
               <button
                 onClick={onOpenLeaveModal}
@@ -331,24 +332,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </button>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3">
-              {personal.leaveBalances.map(b => {
-                const remaining = Math.max(0, b.allocated_days - b.used_days - b.pending_days);
-                return (
-                  <div key={b.name} className="p-3 rounded-2xl bg-slate-50 border border-slate-100">
-                    <p className="text-[11px] font-bold text-slate-700 truncate">{b.name}</p>
-                    <div className="mt-1 flex items-baseline gap-1">
-                      <span className="text-lg font-black text-slate-900">{remaining}</span>
-                      <span className="text-[10px] text-slate-400">/ {b.allocated_days}d left</span>
-                    </div>
-                    {b.pending_days > 0 && (
-                      <span className="text-[10px] text-amber-600 block mt-0.5">
-                        {b.pending_days}d pending approval
-                      </span>
-                    )}
-                  </div>
-                );
-              })}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              {([['Allocated',personal.annualLeave.allocated_days],['Taken',personal.annualLeave.used_days],['Pending',personal.annualLeave.pending_days],['Available',personal.annualLeave.remaining_days]] as const).map(([label,value])=><div key={label} className="p-3 rounded-2xl bg-slate-50 border border-slate-100"><p className="text-[11px] font-bold text-slate-700">{label}</p><div className="mt-1 text-lg font-black text-slate-900">{Number(Number(value).toFixed(2))} <span className="text-xs font-medium">days</span></div></div>)}
             </div>
           </div>
         )}

@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { apiRequest } from '../../api/client';
-import { LeaveCategory, LeaveBalance } from '../../types';
+import { LeaveCategory, AnnualLeaveSummary } from '../../types';
 import { Palmtree, X, Check, AlertCircle } from 'lucide-react';
 
 interface ApplyLeaveModalProps {
@@ -11,7 +11,7 @@ interface ApplyLeaveModalProps {
 
 export const ApplyLeaveModal: React.FC<ApplyLeaveModalProps> = ({ isOpen, onClose, onSuccess }) => {
   const [categories, setCategories] = useState<LeaveCategory[]>([]);
-  const [balances, setBalances] = useState<LeaveBalance[]>([]);
+  const [annualLeave, setAnnualLeave] = useState<AnnualLeaveSummary|null>(null);
   const [selectedCat, setSelectedCat] = useState('');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
@@ -37,8 +37,8 @@ export const ApplyLeaveModal: React.FC<ApplyLeaveModalProps> = ({ isOpen, onClos
         })
         .catch(console.error);
 
-      apiRequest<{ balances: LeaveBalance[] }>('/api/leaves/balances')
-        .then(res => setBalances(res.balances || []))
+      apiRequest<{ annualLeave: AnnualLeaveSummary }>('/api/leaves/balances')
+        .then(res => setAnnualLeave(res.annualLeave))
         .catch(console.error);
 
       const today = new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Dhaka',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
@@ -63,12 +63,9 @@ export const ApplyLeaveModal: React.FC<ApplyLeaveModalProps> = ({ isOpen, onClos
 
   if (!isOpen) return null;
 
-  const currentBalance = balances.find(b => b.category_id === selectedCat);
-  const remainingDays = currentBalance && Number((currentBalance as any).requires_balance ?? 1) === 0
-    ? null
-    : currentBalance
-      ? Math.max(0, currentBalance.allocated_days - currentBalance.used_days - currentBalance.pending_days)
-      : null;
+  const category=categories.find(c=>c.id===selectedCat);
+  const remainingDays=category&&Number(category.requires_balance??1)===1&&annualLeave
+    ? Number(Number(annualLeave.remaining_days).toFixed(2)):null;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -139,7 +136,7 @@ export const ApplyLeaveModal: React.FC<ApplyLeaveModalProps> = ({ isOpen, onClos
               <label className="font-semibold text-slate-700">Leave Category</label>
               {remainingDays !== null && (
                 <span className="text-[11px] font-bold text-teal-700">
-                  {remainingDays} days remaining
+                  {remainingDays} days remaining this year
                 </span>
               )}
             </div>
@@ -150,7 +147,7 @@ export const ApplyLeaveModal: React.FC<ApplyLeaveModalProps> = ({ isOpen, onClos
             >
               {categories.map(c => (
                 <option key={c.id} value={c.id}>
-                  {c.name} ({Number((c as any).requires_balance ?? 1) === 0 ? 'no quota' : `${c.annual_entitlement_days ?? c.default_days_per_year}d/yr`})
+                  {c.name}{Number(c.requires_balance??1)===0?' (unpaid)':''}
                 </option>
               ))}
             </select>

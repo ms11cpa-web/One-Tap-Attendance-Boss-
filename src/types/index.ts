@@ -14,6 +14,10 @@ export interface User {
   joining_date: string;
   employment_end_date?: string | null;
   created_at?: number;
+  annual_leave_allocated?: number | null;
+  annual_leave_used?: number | null;
+  annual_leave_pending?: number | null;
+  annual_leave_remaining?: number | null;
 }
 
 export interface OfficeSettings {
@@ -68,6 +72,14 @@ export interface AttendanceRecord {
   shortfall_minutes: number;
   status: 'present' | 'late' | 'half_day' | 'missing_out';
   schedule_snapshot?: string;
+}
+
+export interface AnnualLeaveSummary {
+  allocated_days: number;
+  used_days: number;
+  pending_days: number;
+  remaining_days: number;
+  unpaid_used_days: number;
 }
 
 export interface LeaveCategory {
