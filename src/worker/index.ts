@@ -3,7 +3,7 @@ import { hashRecoveryCode } from '../server/auth/recovery.ts';
 import type { D1DatabaseLike } from '../server/db/types.ts';
 import { handleBootstrapRequest } from './bootstrap.ts';
 import { handleAmbassadorRequest } from '../server/routes/ambassadors.ts';
-import { notificationApi, scheduledNotificationJobs, deliverPendingPush } from '../server/notifications/notification-core.ts';
+import { notificationApi, scheduledNotificationJobs, deliverPendingPush, isNotificationPath, shouldFlushPush } from '../server/notifications/notification-core.ts';
 import type { PushSecrets } from '../server/notifications/web-push.ts';
 import { handleCrmRequest } from '../server/crm/router.ts';
 import { closePreviousOpenShifts } from '../server/utils/attendance-rollover.ts';
@@ -65,10 +65,11 @@ export default {
         // router, which queries the sessions table.
         if (url.pathname.startsWith('/api/bootstrap/')) {
           apiRes = await handleBootstrapRequest(request.method, url.pathname, body, env);
+        } else if (isNotificationPath(url.pathname)) {
+          apiRes = await notificationApi(request.method,url.pathname,body,{token,ambassadorToken,commissionToken},env.DB,env);
         } else if (url.pathname.startsWith('/api/crm/') || url.pathname.startsWith('/api/ambassadors/crm/')) {
           apiRes = await handleCrmRequest(request.method,url.pathname.startsWith('/api/ambassadors/crm/') ? url.pathname.replace('/api/ambassadors/crm/','/api/crm/') : url.pathname,body,{officeToken:(url.pathname.startsWith('/api/ambassadors/crm/')||url.pathname.startsWith('/api/crm/agent/'))?undefined:token,ambassadorToken:url.pathname.startsWith('/api/ambassadors/crm/')?ambassadorToken:undefined,commissionToken,query},env.DB);
-        } else if (url.pathname.startsWith('/api/ambassadors/notifications/')) {
-          apiRes = await notificationApi(request.method,url.pathname,body,{token,ambassadorToken},env.DB,env);
+
         } else if (url.pathname.startsWith('/api/ambassadors/')) {
           apiRes = await handleAmbassadorRequest(request.method, url.pathname, body, { token, ambassadorToken, ip: clientIp, query }, env.DB);
         } else {
@@ -97,7 +98,7 @@ export default {
       // Refresh remembered-device expiration ONLY for genuine user activity.
       // Passive GET/refresh requests never extend the 20-day inactivity period.
       const activity = request.method.toUpperCase() === 'POST' || request.method.toUpperCase() === 'PUT' || request.method.toUpperCase() === 'DELETE';
-      if (activity && token && apiRes.status < 400 && !['/api/auth/login','/api/auth/logout','/api/auth/logout-all', '/api/auth/recovery/reset'].includes(url.pathname)) {
+      if (activity && token && !(isNotificationPath(url.pathname)&&url.pathname.endsWith('/device')) && !url.pathname.startsWith('/api/ambassadors/notifications/member/') && !url.pathname.startsWith('/api/crm/notifications/') && apiRes.status < 400 && !['/api/auth/login','/api/auth/logout','/api/auth/logout-all', '/api/auth/recovery/reset'].includes(url.pathname)) {
         const activeUser = await getUserFromSession(env.DB, token);
         if (activeUser) {
           const hash = await hashRecoveryCode(token);
@@ -112,8 +113,8 @@ export default {
         }
       }
 
-      if (apiRes.status < 400 && request.method === 'POST' && (['/api/ambassadors/admin/campaigns','/api/ambassadors/admin/reviews','/api/ambassadors/submit'].includes(url.pathname) || /^\/api\/ambassadors\/notifications\/(manager|member)\/test$/.test(url.pathname)) && context) {
-        context.waitUntil(deliverPendingPush(env.DB,env,24).catch(err=>console.warn('[AGN push]',err instanceof Error?err.message:'unknown')));
+      if (apiRes.status < 400 && shouldFlushPush(request.method,url.pathname) && context) {
+        context.waitUntil(deliverPendingPush(env.DB,env,60).catch(err=>console.warn('[Boss push]',err instanceof Error?err.message:'unknown')));
       }
       const headers = new Headers(apiRes.headers || {});
       headers.set('Cache-Control', 'no-store');
@@ -150,7 +151,7 @@ export default {
       await closePreviousOpenShifts(env.DB,today);
       await deactivateExpiredEmployees(env.DB,today);
       await initializeActiveEmployeeBalances(env.DB,today);
-      await scheduledNotificationJobs(env.DB,Date.now());
+      await scheduledNotificationJobs(env.DB,Date.now()).catch(error=>console.warn("[Boss reminders]",error instanceof Error?error.message:"unknown"));
       await deliverPendingPush(env.DB,env,80);
     })());
   },

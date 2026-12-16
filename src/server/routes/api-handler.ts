@@ -234,8 +234,10 @@ export async function handleApiRequest(
 
   if (urlPath === '/api/auth/logout' && normalizedMethod === 'POST') {
     if (context.token) {
-      await db.prepare('DELETE FROM sessions WHERE id = ? OR id = ?')
-        .bind(await hashRecoveryCode(context.token), context.token).run();
+      const hashed=await hashRecoveryCode(context.token);
+      const session=await db.prepare('SELECT user_id FROM sessions WHERE id=? OR id=?').bind(hashed,context.token).first<{user_id:string}>();
+      if(session&&typeof body.push_endpoint==='string')await db.prepare("DELETE FROM amb_push_subscriptions WHERE owner_type='manager' AND owner_id=? AND endpoint=?").bind(session.user_id,body.push_endpoint.slice(0,2100)).run();
+      await db.prepare('DELETE FROM sessions WHERE id=? OR id=?').bind(hashed,context.token).run();
     }
     return {
       status: 200,
@@ -286,6 +288,7 @@ export async function handleApiRequest(
       .run();
 
     await db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(user.id).run();
+    await db.prepare("DELETE FROM amb_push_subscriptions WHERE owner_type='manager' AND owner_id=?").bind(user.id).run();
     await logAudit(db, user, 'PASSWORD_CHANGE', 'user', user.id, { employee_id: user.employee_id }, context.ip);
 
     return { status: 200, data: { success: true, message: 'Password updated successfully.' } };
@@ -330,6 +333,7 @@ export async function handleApiRequest(
     await db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?')
       .bind(passwordHash, now, target.id).run();
     await db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(target.id).run();
+    await db.prepare("DELETE FROM amb_push_subscriptions WHERE owner_type='manager' AND owner_id=?").bind(target.id).run();
     await db.prepare('DELETE FROM admin_recovery_attempts WHERE user_id = ?').bind(target.id).run();
     await logAudit(db, null, 'ADMIN_RECOVERY_RESET', 'user', target.id, { employee_id: employeeId }, context.ip);
     return { status: 200, data: { success: true, message: 'Password updated. Sign in with your new password.' } };
@@ -369,6 +373,7 @@ export async function handleApiRequest(
 
   if (urlPath === '/api/auth/logout-all' && normalizedMethod === 'POST') {
     await db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(user.id).run();
+    await db.prepare("DELETE FROM amb_push_subscriptions WHERE owner_type='manager' AND owner_id=?").bind(user.id).run();
     await logAudit(db, user, 'LOGOUT_ALL_DEVICES', 'user', user.id, {}, context.ip);
     return { status: 200, headers: { 'Set-Cookie': 'boss_session=; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=0' }, data: { success: true } };
   }
@@ -2300,8 +2305,9 @@ export async function handleApiRequest(
 
     if (status !== 'active' || role === 'employee') {
       await db.prepare('DELETE FROM amb_program_managers WHERE user_id=?').bind(targetId).run();
-      await db.prepare("DELETE FROM amb_push_subscriptions WHERE owner_type='manager' AND owner_id=?").bind(targetId).run();
     }
+    if(status!=='active'||role!==String(targetUser.role)||joiningDate!==String(targetUser.joining_date)||String(employmentEndDate||'')!==String(targetUser.employment_end_date||''))
+      await db.prepare("DELETE FROM amb_push_subscriptions WHERE owner_type='manager' AND owner_id=?").bind(targetId).run();
     if(status==='active'&&String(targetUser.status)!=='active'&&(!employmentEndDate||employmentEndDate>=todayDateStr))
       await ensureLeaveBalances(db,targetId,Number(todayDateStr.slice(0,4)),joiningDate);
     await logAudit(db, user, 'UPDATE_EMPLOYEE', 'user', targetId, { name, role, status, team, joiningDate, employmentEndDate, managerId }, context.ip);
@@ -2329,6 +2335,7 @@ export async function handleApiRequest(
       .run();
 
     await db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(targetId).run();
+    await db.prepare("DELETE FROM amb_push_subscriptions WHERE owner_type='manager' AND owner_id=?").bind(targetId).run();
     await logAudit(db, user, 'ADMIN_RESET_PASSWORD', 'user', targetId, {}, context.ip);
 
     return { status: 200, data: { success: true, message: 'Employee password reset successfully.' } };

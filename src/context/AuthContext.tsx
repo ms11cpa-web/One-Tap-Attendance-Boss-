@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
 import { User, OfficeSettings } from '../types';
 import { apiRequest, ApiError, setStoredToken, getStoredToken } from '../api/client';
+import { currentPushEndpoint } from '../api/push-device';
 import { useWorkforceRevision } from '../api/workforce-refresh';
 
 interface AuthContextType {
@@ -98,7 +99,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const logout = async () => {
     try {
-      await apiRequest('/api/auth/logout', { method: 'POST' });
+      await apiRequest('/api/auth/logout', { method: 'POST',body:JSON.stringify({push_endpoint:await currentPushEndpoint()}) });
     } catch {
       // ignore
     } finally {

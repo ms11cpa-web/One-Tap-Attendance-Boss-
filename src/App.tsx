@@ -21,6 +21,7 @@ import { apiRequest } from './api/client';
 import { notifyWorkforceChanged, useWorkforceRevision } from './api/workforce-refresh';
 import { RefreshCw } from 'lucide-react';
 import { AmbassadorAdminView } from './components/ambassadors/AmbassadorAdminView';
+import { NotificationCenter } from './components/ambassadors/NotificationCenter';
 import { AmbassadorPortal } from './components/ambassadors/AmbassadorPortal';
 import { CrmWorkspace } from './components/crm/CrmWorkspace';
 import { CommissionPortal } from './components/crm/CommissionPortal';
@@ -29,7 +30,7 @@ import { BossThemeProvider } from './theme/ThemeContext';
 const MainApp: React.FC = () => {
   const { user, loading } = useAuth();
   const workforceRevision=useWorkforceRevision();
-  const [currentTab, setCurrentTab] = useState<NavTab>(() => new URLSearchParams(window.location.search).get('hub') === 'campus' ? 'ambassadors' : 'dashboard');
+  const [currentTab, setCurrentTab] = useState<NavTab>(()=>{const hub=new URLSearchParams(window.location.search).get('hub');return hub==='campus'?'ambassadors':hub==='commission'?'commission_team':hub==='attendance'?'history':hub==='requests'?'requests':'dashboard';});
 
   // Global modals
   const [showLeaveModal, setShowLeaveModal] = useState(false);
@@ -110,6 +111,7 @@ const MainApp: React.FC = () => {
 
         {/* Content Area */}
         <main className="flex-1 p-4 sm:p-6 lg:p-8 pb-24 md:pb-8 max-w-full overflow-x-hidden">
+          <div className="mb-4"><NotificationCenter key={user.id} owner="staff"/></div>
           {currentTab === 'dashboard' && (
             <DashboardView
               onNavigateTab={setCurrentTab}

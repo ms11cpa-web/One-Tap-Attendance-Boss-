@@ -1,3 +1,4 @@
+import { currentPushEndpoint } from '../../api/push-device';
 import React, { useCallback, useEffect, useState } from 'react';
 import { apiRequest } from '../../api/client';
 import { PasswordInput } from '../auth/PasswordInput';
@@ -38,7 +39,7 @@ export const AmbassadorPortal:React.FC = () => {
   const submitLogin=async(e:React.FormEvent)=>{e.preventDefault();setBusy(true);setError('');
     try {await apiRequest('/api/ambassadors/login',{method:'POST',body:JSON.stringify({ambassador_code:code,password})});setPassword('');await refresh();}
     catch(e){setError(e instanceof Error?e.message:'Sign-in failed');}finally{setBusy(false);}};
-  const logout=async()=>{await apiRequest('/api/ambassadors/logout',{method:'POST',body:'{}'}).catch(()=>{});setMember(null);setData(null);setPassword('');setNotice('');};
+  const logout=async()=>{await apiRequest('/api/ambassadors/logout',{method:'POST',body:JSON.stringify({push_endpoint:await currentPushEndpoint()})}).catch(()=>{});setMember(null);setData(null);setPassword('');setNotice('');};
   const changePassword=async(e:React.FormEvent)=>{e.preventDefault();setBusy(true);setError('');
     try {await apiRequest('/api/ambassadors/change-password',{method:'POST',body:JSON.stringify({current_password:currentPassword,new_password:newPassword})});
       setCurrentPassword('');setNewPassword('');setNotice('Password changed successfully.');await refresh();}

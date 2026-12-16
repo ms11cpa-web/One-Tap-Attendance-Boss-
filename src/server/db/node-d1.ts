@@ -272,6 +272,15 @@ export async function getOrCreateNodeD1Database(): Promise<NodeD1Database> {
     else if(!hasLocalMigrationMarker(db,marker)) throw new Error(`Local migration marker ${marker} is incomplete.`);
   }
 
+  // 0021 predates the local marker convention. Its pool table is the
+  // existence guard, and the migration runs transactionally before 0022.
+  const poolExists=db.exec("SELECT name FROM sqlite_master WHERE type='table' AND name='employee_annual_leave_pools'");
+  if(!poolExists[0]?.values.length)applyLocalMigration(db,path.resolve('migrations/0021_employee_annual_leave_pool.sql'));
+  const pushMarker='boss_background_notifications_migration_marker';
+  const pushExists=db.exec(`SELECT name FROM sqlite_master WHERE type='table' AND name='${pushMarker}'`);
+  if(!pushExists[0]?.values.length)applyLocalMigration(db,path.resolve('migrations/0022_boss_background_notifications.sql'));
+  else if(!hasLocalMigrationMarker(db,pushMarker))throw new Error('Local notification migration is incomplete.');
+
   // Seed default data if users table is empty
   await seedInitialData(nodeDb);
 

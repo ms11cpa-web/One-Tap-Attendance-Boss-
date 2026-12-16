@@ -26,7 +26,7 @@ test('VAPID signature verifies and encrypted payload decrypts with browser ECDH 
  const auth=crypto.getRandomValues(new Uint8Array(16));
  let captured;
  const response=await mod.sendWebPush({endpoint:'https://fcm.googleapis.com/fcm/send/test',p256dh:b64url(receiverPublic),auth:b64url(auth)},
-  {title:'AGN task',body:'Review your assignment',url:'/ambassadors',tag:'xyz'},vapid,async(_url,options)=>{captured=options;return {status:201};});
+  {title:'AGN task',body:'Review your assignment',url:'/ambassadors',tag:'xyz',silent:true},vapid,async(_url,options)=>{captured=options;return {status:201};});
  assert.equal(response,201);
  const jwt=captured.headers.Authorization.split('t=')[1].split(',')[0];
  const [header,payload,signature]=jwt.split('.');
@@ -44,4 +44,5 @@ test('VAPID signature verifies and encrypted payload decrypts with browser ECDH 
  const plain=Buffer.from(await crypto.subtle.decrypt({name:'AES-GCM',iv:nonce},aes,encrypted));
  assert.equal(plain.at(-1),2);
  assert.equal(JSON.parse(plain.subarray(0,-1)).title,'AGN task');
+ assert.equal(JSON.parse(plain.subarray(0,-1)).silent,true);
 });

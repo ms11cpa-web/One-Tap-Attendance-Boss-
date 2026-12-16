@@ -128,7 +128,12 @@ export async function handleCrmRequest(method:string,rawPath:string,body:Dict,ct
    return {status:200,data:{success:true,must_change_password:!!agent.must_change_password},headers:{'Set-Cookie':`${cookie}=${token}; HttpOnly; Secure; SameSite=Lax; Path=/api/crm; Max-Age=${sessionMax/1000}`}};
  }
  if(path==='/api/crm/logout'&&verb==='POST'){
-   if(ctx.commissionToken)await db.prepare('DELETE FROM crm_commission_sessions WHERE id=?').bind(await hashRecoveryCode(ctx.commissionToken)).run();
+   if(ctx.commissionToken){
+     const hash=await hashRecoveryCode(ctx.commissionToken);
+     const session=await db.prepare('SELECT agent_id FROM crm_commission_sessions WHERE id=?').bind(hash).first<{agent_id:string}>();
+     if(session&&typeof body.push_endpoint==='string')await db.prepare("DELETE FROM amb_push_subscriptions WHERE owner_type='agent' AND owner_id=? AND endpoint=?").bind(session.agent_id,body.push_endpoint.slice(0,2100)).run();
+     await db.prepare('DELETE FROM crm_commission_sessions WHERE id=?').bind(hash).run();
+   }
    return {status:200,data:{success:true},headers:{'Set-Cookie':`${cookie}=; HttpOnly; Secure; SameSite=Lax; Path=/api/crm; Max-Age=0`}};
  }
  const a=await actorFor(db,ctx);
@@ -395,7 +400,9 @@ export async function handleCrmRequest(method:string,rawPath:string,body:Dict,ct
    const rights=await delegated(db,a);if(!rights.agents)return fail(403,'Agent administration is restricted.');
    const status=str(body.status,10);if(!['active','inactive'].includes(status))return fail(400,'Invalid status.');
    const result=await db.prepare('UPDATE crm_commission_agents SET status=?,updated_at=? WHERE id=?')
-      .bind(status,now,str(body.id,70)).run();return success({success:true,changed:result.meta?.changes??0});
+      .bind(status,now,str(body.id,70)).run();
+   if(status==='inactive')await db.prepare("DELETE FROM amb_push_subscriptions WHERE owner_type='agent' AND owner_id=?").bind(str(body.id,70)).run();
+   return success({success:true,changed:result.meta?.changes??0});
  }
  if(path==='/api/crm/agents/reset-password'&&verb==='PUT'){
    const rights=await delegated(db,a);if(!rights.agents)return fail(403,'Agent administration is restricted.');
@@ -407,6 +414,7 @@ export async function handleCrmRequest(method:string,rawPath:string,body:Dict,ct
      db.prepare('UPDATE crm_commission_agents SET password_hash=?,must_change_password=1,updated_at=? WHERE id=?')
        .bind(await hashPassword(password),now,id),
      db.prepare('DELETE FROM crm_commission_sessions WHERE agent_id=?').bind(id),
+     db.prepare("DELETE FROM amb_push_subscriptions WHERE owner_type='agent' AND owner_id=?").bind(id),
      db.prepare('INSERT INTO audit_logs(id,user_id,user_name,action,resource_type,resource_id,details,timestamp) VALUES(?,?,?,?,?,?,?,?)')
        .bind(uuid(),a.id,a.name,'COMMISSION_PASSWORD_RESET','commission_agent',id,'Forced temporary-password change',now)
    ]);

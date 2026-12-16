@@ -8,7 +8,7 @@ import { handleApiRequest, getUserFromSession, REMEMBER_IDLE_MS, SHORT_SESSION_M
 import { hashRecoveryCode } from './src/server/auth/recovery.ts';
 import { handleAmbassadorRequest } from './src/server/routes/ambassadors.ts';
 import { handleCrmRequest } from './src/server/crm/router.ts';
-import { notificationApi } from './src/server/notifications/notification-core.ts';
+import { notificationApi, isNotificationPath, shouldFlushPush, deliverPendingPush } from './src/server/notifications/notification-core.ts';
 import { handleBootstrapRequest } from './src/worker/bootstrap.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -42,11 +42,10 @@ async function startServer() {
 
       const result = await (req.path.startsWith('/api/bootstrap/')
         ? handleBootstrapRequest(req.method, req.path, body, { DB: db, BOSS_BOOTSTRAP_SECRET: process.env.BOSS_BOOTSTRAP_SECRET })
+        : isNotificationPath(req.path) ? notificationApi(req.method,req.path,body,{token,ambassadorToken:req.cookies?.boss_ambassador_session,commissionToken:req.cookies?.boss_commission_session},db,process.env)
         : (req.path.startsWith('/api/crm/') || req.path.startsWith('/api/ambassadors/crm/')) ? handleCrmRequest(
         req.method,req.path.startsWith('/api/ambassadors/crm/')?req.path.replace('/api/ambassadors/crm/','/api/crm/'):req.path,body,
         {officeToken:(req.path.startsWith('/api/ambassadors/crm/')||req.path.startsWith('/api/crm/agent/'))?undefined:token,ambassadorToken:req.path.startsWith('/api/ambassadors/crm/')?req.cookies?.boss_ambassador_session:undefined,commissionToken:req.cookies?.boss_commission_session,query},db
-      ) : req.path.startsWith('/api/ambassadors/notifications/') ? notificationApi(
-        req.method,req.path,body,{token,ambassadorToken:req.cookies?.boss_ambassador_session},db,process.env
       ) : req.path.startsWith('/api/ambassadors/') ? handleAmbassadorRequest(
         req.method, req.path, body, { token, ambassadorToken: req.cookies?.boss_ambassador_session, ip, query }, db
       ) : handleApiRequest(
@@ -59,7 +58,7 @@ async function startServer() {
       )) as { status: number; data?: unknown; headers?: Record<string, string>; binary?: Uint8Array };
 
       const activeMethod = ['POST', 'PUT', 'DELETE'].includes(req.method.toUpperCase());
-      if (activeMethod && token && result.status < 400 && !['/api/auth/login','/api/auth/logout','/api/auth/logout-all','/api/auth/recovery/reset'].includes(req.path)) {
+      if (activeMethod && token && !(isNotificationPath(req.path)&&req.path.endsWith('/device')) && !req.path.startsWith('/api/ambassadors/notifications/member/') && !req.path.startsWith('/api/crm/notifications/') && result.status < 400 && !['/api/auth/login','/api/auth/logout','/api/auth/logout-all','/api/auth/recovery/reset'].includes(req.path)) {
         const sessionUser = await getUserFromSession(db, token);
         if (sessionUser) {
           const hash = await hashRecoveryCode(token);
@@ -72,6 +71,7 @@ async function startServer() {
           }
         }
       }
+      if(result.status<400&&shouldFlushPush(req.method,req.path))void deliverPendingPush(db,process.env,60).catch(()=>{});
       res.setHeader('Cache-Control', 'no-store');
       if (result.headers) {
         for (const [key, value] of Object.entries(result.headers)) {

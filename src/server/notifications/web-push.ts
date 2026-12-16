@@ -28,7 +28,7 @@ export function validateSubscription(s:unknown):s is Subscription {
 export function validVapid(secrets:PushSecrets):boolean {
   try {return !!(secrets.VAPID_SUBJECT&&/^(mailto:|https:\/\/)/.test(secrets.VAPID_SUBJECT)&&b64decode(secrets.VAPID_PUBLIC_KEY||'').length===65&&b64decode(secrets.VAPID_PRIVATE_KEY||'').length===32);}catch{return false;}
 }
-export async function sendWebPush(subscription:Subscription, data:{title:string;body:string;url:string;tag:string}, secrets:PushSecrets, fetcher:typeof fetch=fetch):Promise<number> {
+export async function sendWebPush(subscription:Subscription, data:{title:string;body:string;url:string;tag:string;silent?:boolean}, secrets:PushSecrets, fetcher:typeof fetch=fetch):Promise<number> {
   if(!validateSubscription(subscription)||!validVapid(secrets)) throw new Error('Invalid Web Push subscription or VAPID settings');
   const publicKey=b64decode(secrets.VAPID_PUBLIC_KEY!);const privateKey=b64decode(secrets.VAPID_PRIVATE_KEY!);
   const jwtHeader=b64url(enc.encode(JSON.stringify({typ:'JWT',alg:'ES256'})));
@@ -53,6 +53,6 @@ export async function sendWebPush(subscription:Subscription, data:{title:string;
   const ciphertext=new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv:raw(nonce)},aes,raw(plaintext)));
   const recordSize=new Uint8Array(4);new DataView(recordSize.buffer).setUint32(0,4096);
   const body=concat(salt,recordSize,new Uint8Array([serverPublic.length]),serverPublic,ciphertext);
-  const response=await fetcher(subscription.endpoint,{method:'POST',headers:{'TTL':'3600','Content-Encoding':'aes128gcm','Content-Type':'application/octet-stream','Authorization':`vapid t=${token}, k=${secrets.VAPID_PUBLIC_KEY}`},body:raw(body)});
+  const response=await fetcher(subscription.endpoint,{method:'POST',redirect:'error',headers:{'TTL':'3600','Content-Encoding':'aes128gcm','Content-Type':'application/octet-stream','Authorization':`vapid t=${token}, k=${secrets.VAPID_PUBLIC_KEY}`},body:raw(body)});
   return response.status;
 }

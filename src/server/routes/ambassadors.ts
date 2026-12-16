@@ -61,7 +61,12 @@ export async function handleAmbassadorRequest(
   }
 
   if (path === '/api/ambassadors/logout' && verb === 'POST') {
-    if (ctx.ambassadorToken) await db.prepare('DELETE FROM amb_sessions WHERE id=?').bind(await hashRecoveryCode(ctx.ambassadorToken)).run();
+    if(ctx.ambassadorToken){
+      const hash=await hashRecoveryCode(ctx.ambassadorToken);
+      const session=await db.prepare('SELECT ambassador_id FROM amb_sessions WHERE id=?').bind(hash).first<{ambassador_id:string}>();
+      if(session&&typeof body.push_endpoint==='string')await db.prepare("DELETE FROM amb_push_subscriptions WHERE owner_type='ambassador' AND owner_id=? AND endpoint=?").bind(session.ambassador_id,body.push_endpoint.slice(0,2100)).run();
+      await db.prepare('DELETE FROM amb_sessions WHERE id=?').bind(hash).run();
+    }
     return { status: 200, headers: { 'Set-Cookie': `${adminCookie}=; HttpOnly; Secure; SameSite=Lax; Path=/api/ambassadors; Max-Age=0` }, data: { success: true } };
   }
 
@@ -151,7 +156,7 @@ export async function handleAmbassadorRequest(
       if (target.role === 'employee') return error(400, 'Assign an existing office administrator or manager, not a regular employee.');
       if (body.remove === true) {
         await db.prepare('DELETE FROM amb_program_managers WHERE user_id=?').bind(target.id).run();
-        await db.prepare("DELETE FROM amb_push_subscriptions WHERE owner_type='manager' AND owner_id=?").bind(target.id).run();
+        // Campus access is checked at delivery time; retain their office notification devices.
       }
       else await db.prepare('INSERT OR IGNORE INTO amb_program_managers (user_id,assigned_at) VALUES (?,?)').bind(target.id,Date.now()).run();
       await logAudit(db,staff,'AMBASSADOR_MANAGER_ACCESS','campus_hub',target.id,{ remove:body.remove === true },ctx.ip);
@@ -380,6 +385,7 @@ export async function handleAmbassadorRequest(
       if (!member) return error(404, 'Ambassador not found.');
       await db.prepare('UPDATE amb_people SET password_hash=?,must_change_password=1,updated_at=? WHERE id=?').bind(await hashPassword(pass),Date.now(),id).run();
       await db.prepare('DELETE FROM amb_sessions WHERE ambassador_id=?').bind(id).run();
+      await db.prepare("DELETE FROM amb_push_subscriptions WHERE owner_type='ambassador' AND owner_id=?").bind(id).run();
       await logAudit(db,staff,'AMBASSADOR_PASSWORD_RESET','amb_person',id,{},ctx.ip);
       return ok({ success: true });
     }
