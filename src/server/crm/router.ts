@@ -19,7 +19,7 @@ const daysAfterDhaka=(ts:number,days:number)=>{const d=getDhakaDateString(new Da
 const dateOk=(v:string)=>/^\d{4}-\d\d-\d\d$/.test(v)&&!Number.isNaN(Date.parse(v))&&new Date(v+'T00:00:00Z').toISOString().slice(0,10)===v;
 const rowList=async(db:D1DatabaseLike,sql:string,...vals:unknown[])=>((await db.prepare(sql).bind(...vals).all<Dict>()).results||[]);
 const admin=(a:Actor)=>a.kind==='office'&&['super_admin','hr_admin'].includes(a.role);
-const stages=['New','Contacted','Counselling','Application Started','Offer Letter Received','On Board','Documents Submitted to VFS','VFS Appointment Waiting','Embassy Waiting','Visa Approved','Visa Refused','Closed - Not Interested','Other'];
+const stages=['New','Contacted','Counselling','Qualified','Application Planning','Application In Progress','Application Review','Application Completed','On Hold','Other'];
 const cookie='boss_commission_session';
 const sessionMax=12*60*60*1000;
 const validPhone=(s:string)=>/^\+?[\d()\s-]{7,24}$/.test(s);
@@ -97,9 +97,12 @@ async function readAllExport(db:D1DatabaseLike,sql:string,args:unknown[]):Promis
  }
  return null; // fail explicitly rather than silently deliver a partial export
 }
+function trailStatement(db:D1DatabaseLike,leadId:string,a:Actor,action:string,from:unknown,to:unknown,note=''){
+  return db.prepare(`INSERT INTO crm_lead_history(id,lead_id,action,old_value,new_value,note,actor_type,actor_id,created_at)
+    VALUES(?,?,?,?,?,?,?,?,?)`).bind(uuid(),leadId,action,from===undefined?null:JSON.stringify(from),to===undefined?null:JSON.stringify(to),note,a.kind,a.id,Date.now());
+}
 async function trail(db:D1DatabaseLike,leadId:string,a:Actor,action:string,from:unknown,to:unknown,note=''){
-  await db.prepare(`INSERT INTO crm_lead_history(id,lead_id,action,old_value,new_value,note,actor_type,actor_id,created_at)
-    VALUES(?,?,?,?,?,?,?,?,?)`).bind(uuid(),leadId,action,from===undefined?null:JSON.stringify(from),to===undefined?null:JSON.stringify(to),note,a.kind,a.id,Date.now()).run();
+  await trailStatement(db,leadId,a,action,from,to,note).run();
 }
 
 export async function handleCrmRequest(method:string,rawPath:string,body:Dict,ctx:Context,db:D1DatabaseLike):Promise<Reply>{
@@ -161,7 +164,7 @@ export async function handleCrmRequest(method:string,rawPath:string,body:Dict,ct
    if(!admin(a))return fail(403,'Only Super Admin / HR Admin may import historical students.');
    const rows=Array.isArray(body.rows)?body.rows:[];
    if(rows.length<1||rows.length>50)return fail(400,'Import 1 to 50 rows per batch.');
-   const commit=body.commit===true,confirmed=body.consent_confirmed===true;
+   const commit=body.commit===true;
    const file=str(body.filename,150)||'historical-leads.csv';
    const issues:{row:number;reason:string}[]=[],accepted:Dict[]=[],seen=new Set<string>();
    for(let i=0;i<rows.length;i++){
@@ -171,7 +174,7 @@ export async function handleCrmRequest(method:string,rawPath:string,body:Dict,ct
      let reason='';
      if(full_name.length<2||!validPhone(phone)||!validEmail(email))reason='Name, valid phone or email is missing/invalid';
      else if(seen.has(normalized))reason='Duplicate telephone within this batch';
-     else if(await db.prepare('SELECT id FROM crm_leads WHERE phone_normalized=?').bind(normalized).first())reason='Possible existing student: matching phone (manual review required)';
+     else if(await db.prepare('SELECT lead_id FROM crm_lead_contacts WHERE phone_normalized=?').bind(normalized).first())reason='Possible existing student: matching phone (manual review required)';
      seen.add(normalized);
      if(reason)issues.push({row:i+1,reason});
      else accepted.push({full_name,phone,normalized,email,preferred_countries:str(input.preferred_countries,300),notes:str(input.notes,1500),referrer_display:str(input.referrer_display,150)||'Historical AGN lead sheet'});
@@ -179,29 +182,34 @@ export async function handleCrmRequest(method:string,rawPath:string,body:Dict,ct
    if(!commit)return success({accepted:accepted.length,issues,total:rows.length});
    // Never silently accept a partial batch on confirm. The operator can remove invalid rows.
    if(issues.length)return {status:409,data:{error:'Correct or remove duplicate/invalid rows before importing.',issues}};
-   const batchId=uuid(),due=confirmed?daysAfterDhaka(now,1):null;
+   const batchId=uuid(),due=null;
    const statements=[db.prepare('INSERT INTO crm_import_batches(id,imported_by,source_filename,row_count,created_at) VALUES(?,?,?,?,?)').bind(batchId,a.id,file,accepted.length,now)];
    for(const r of accepted){
      const id=uuid();
-     statements.push(db.prepare(`INSERT INTO crm_leads(id,full_name,phone,phone_normalized,email,preferred_countries,referrer_type,referrer_id,referrer_display,created_by_type,created_by_id,consent_confirmed_at,assigned_to_user_id,referral_status,stage,client_status,notes,next_followup_at,created_at,updated_at,import_batch_id)
-       VALUES(?,?,?,?,?,?,'third_party',NULL,?,'office',?, ?,NULL,'pending','New','lead',?,?,?,?,?)`)
-       .bind(id,r.full_name,r.phone,r.normalized,r.email||null,r.preferred_countries,r.referrer_display,a.id,confirmed?now:0,r.notes,due,now,now,batchId));
+     statements.push(db.prepare(`INSERT INTO crm_leads(id,full_name,phone,phone_normalized,email,preferred_countries,referrer_type,referrer_id,referrer_display,created_by_type,created_by_id,consent_confirmed_at,assigned_to_user_id,referral_status,stage,client_status,notes,next_followup_at,created_at,updated_at,import_batch_id,consent_source,consent_evidence,consent_verified_by)
+       VALUES(?,?,?,?,?,?,'third_party',NULL,?,'office',?, ?,NULL,'pending','New','lead',?,?,?,?,?,NULL,NULL,NULL)`)
+       .bind(id,r.full_name,r.phone,r.normalized,r.email||null,r.preferred_countries,r.referrer_display,a.id,0,r.notes,due,now,now,batchId));
      statements.push(db.prepare("INSERT INTO crm_lead_profiles(lead_id,relationship_status,updated_at) VALUES(?,'lead',?)").bind(id,now));
+     statements.push(db.prepare(`INSERT INTO crm_lead_contacts(lead_id,phone_normalized,shared_phone_confirmed,relationship_label,confirmed_by,confirmed_at,created_at,updated_at)
+       VALUES(?,?,0,NULL, NULL,NULL,?,?)`).bind(id,r.normalized,now,now));
    }
    statements.push(db.prepare('INSERT INTO audit_logs(id,user_id,user_name,action,resource_type,resource_id,details,timestamp) VALUES(?,?,?,?,?,?,?,?)')
-     .bind(uuid(),a.id,a.name,'CRM_IMPORT','crm_import',batchId,JSON.stringify({filename:file,rows:accepted.length,consent_confirmed:confirmed}),now));
+     .bind(uuid(),a.id,a.name,'CRM_IMPORT','crm_import',batchId,JSON.stringify({filename:file,rows:accepted.length,consent_confirmed:false,reason:'Imported records require individual consent verification.'}),now));
    try{await db.batch(statements);}catch{return fail(409,'Import cancelled: one of these students may already exist. No rows in this batch were saved.');}
-   return success({imported:accepted.length,batch_id:batchId,consent_status:confirmed?'confirmed':'unverified'});
+   return success({imported:accepted.length,batch_id:batchId,consent_status:'unverified'});
  }
  // Imported contacts with unknown consent cannot enter the calling queue until verified.
  if(path==='/api/crm/leads/consent'&&verb==='PUT'){
    const id=str(body.id,80),lead=await db.prepare('SELECT * FROM crm_leads WHERE id=?').bind(id).first<Dict>();
    if(!lead)return fail(404,'Student not found.');
    if(!(await canManageLead(db,a,lead)))return fail(403,'Case-manager permission required.');
-   if(body.confirmed!==true||str(body.evidence,500).length<5)return fail(400,'Confirm lawful permission and describe its source.');
-   await db.batch([
-     db.prepare('UPDATE crm_leads SET consent_confirmed_at=?,next_followup_at=COALESCE(next_followup_at,?),updated_at=? WHERE id=?').bind(now,daysAfterDhaka(now,1),now,id),
-     db.prepare('INSERT INTO crm_lead_history(id,lead_id,action,old_value,new_value,note,actor_type,actor_id,created_at) VALUES(?,?,?,?,?,?,?,?,?)').bind(uuid(),id,'contact_consent_verified',null,JSON.stringify({verified_at:now}),str(body.evidence,500),a.kind,a.id,now)
+   const source=str(body.source,30),evidence=str(body.evidence,500);
+   if(body.confirmed!==true||!['website_form','in_person','phone','referral_form','email','other'].includes(source)||evidence.length<5)return fail(400,'Select the consent source and provide evidence of lawful permission.');
+   const results=await db.batch([
+     db.prepare('UPDATE crm_leads SET consent_confirmed_at=?,consent_source=?,consent_evidence=?,consent_verified_by=?,next_followup_at=COALESCE(next_followup_at,?),updated_at=? WHERE id=?')
+       .bind(now,source,evidence,a.id,daysAfterDhaka(now,1),now,id),
+     db.prepare('INSERT INTO crm_lead_history(id,lead_id,action,old_value,new_value,note,actor_type,actor_id,created_at) VALUES(?,?,?,?,?,?,?,?,?)')
+       .bind(uuid(),id,'contact_consent_verified',JSON.stringify({consent_confirmed_at:lead.consent_confirmed_at||0}),JSON.stringify({verified_at:now,source}),evidence,a.kind,a.id,now)
    ]);
    return success({success:true});
  }
@@ -217,9 +225,9 @@ export async function handleCrmRequest(method:string,rawPath:string,body:Dict,ct
    const clause=filter==='clients'?"p.relationship_status IN ('active_client','on_hold','completed')":filter==='closed'?"p.relationship_status IN ('lost','closed')":filter==='leads'?"p.relationship_status='lead'":filter==='followups'?"l.next_followup_at IS NOT NULL AND l.next_followup_at <= ? AND p.relationship_status IN ('lead','active_client') AND l.referral_status='approved' AND l.consent_confirmed_at>0":filter==='upcoming'?"l.next_followup_at > ? AND p.relationship_status IN ('lead','active_client') AND l.referral_status='approved' AND l.consent_confirmed_at>0":'1=1';
    const textSql=q?' AND (l.full_name LIKE ? OR l.phone LIKE ? OR l.referrer_display LIKE ? OR l.id LIKE ?)':'';
    const vals=[...args,...(['followups','upcoming'].includes(filter)?[getDhakaDateString()]:[]),...(q?[`%${q}%`,`%${q}%`,`%${q}%`,`%${q}%`]:[])];
-   const joined=` FROM crm_leads l JOIN crm_lead_profiles p ON p.lead_id=l.id LEFT JOIN users o ON o.id=l.assigned_to_user_id WHERE (${where}) AND (${clause})${textSql}`;
+   const joined=` FROM crm_leads l JOIN crm_lead_profiles p ON p.lead_id=l.id LEFT JOIN crm_lead_contacts c ON c.lead_id=l.id LEFT JOIN users o ON o.id=l.assigned_to_user_id WHERE (${where}) AND (${clause})${textSql}`;
    const count=await db.prepare(`SELECT COUNT(*) AS n${joined}`).bind(...vals).first<{n:number}>();
-   const rows=await rowList(db,`SELECT l.*,p.relationship_status,p.closed_reason,p.closed_at,p.converted_at,p.education_level,p.study_subject,p.target_intake,p.budget_band,p.preferred_contact${joined} ORDER BY ${['followups','upcoming'].includes(filter)?'l.next_followup_at ASC,':''} l.updated_at DESC,l.id DESC LIMIT ? OFFSET ?`,...vals,pageSize,(page-1)*pageSize);
+   const rows=await rowList(db,`SELECT l.*,p.relationship_status,p.closed_reason,p.closed_at,p.converted_at,p.education_level,p.study_subject,p.target_intake,p.budget_band,p.preferred_contact,c.shared_phone_confirmed,c.relationship_label AS shared_phone_relationship${joined} ORDER BY ${['followups','upcoming'].includes(filter)?'l.next_followup_at ASC,':''} l.updated_at DESC,l.id DESC LIMIT ? OFFSET ?`,...vals,pageSize,(page-1)*pageSize);
    const rights=await delegated(db,a);
    if(!admin(a)&&!rights.leads)rows.forEach(l=>{delete l.notes;delete l.address;});
    return success({rows,total:Number(count?.n||0),page,page_size:pageSize});
@@ -229,7 +237,7 @@ export async function handleCrmRequest(method:string,rawPath:string,body:Dict,ct
    const rights=await delegated(db,a);
    if(a.kind!=='office'||!rights.leads)return fail(403,'An authorized CRM manager account is required for exports.');
    const {where,args}=scopeWhere(a,true);
-   const leads=await readAllExport(db,`SELECT l.id,l.full_name,l.phone,l.email,l.address,l.preferred_countries,l.referrer_type,l.referrer_display,l.referral_status,l.stage,l.client_status,l.assigned_to_user_id,l.last_contacted_at,l.next_followup_at,l.created_at,p.relationship_status,p.closed_reason,p.closed_at,p.education_level,p.study_subject,p.target_intake,p.budget_band FROM crm_leads l JOIN crm_lead_profiles p ON p.lead_id=l.id LEFT JOIN users o ON o.id=l.assigned_to_user_id WHERE (${where}) ORDER BY l.created_at DESC,l.id DESC`,args);
+   const leads=await readAllExport(db,`SELECT l.id,l.full_name,l.phone,l.email,l.address,l.preferred_countries,l.referrer_type,l.referrer_display,l.referral_status,l.stage,l.client_status,l.assigned_to_user_id,l.last_contacted_at,l.next_followup_at,l.created_at,c.shared_phone_confirmed,c.relationship_label AS shared_phone_relationship,p.relationship_status,p.closed_reason,p.closed_at,p.education_level,p.study_subject,p.target_intake,p.budget_band FROM crm_leads l JOIN crm_lead_profiles p ON p.lead_id=l.id LEFT JOIN crm_lead_contacts c ON c.lead_id=l.id LEFT JOIN users o ON o.id=l.assigned_to_user_id WHERE (${where}) ORDER BY l.created_at DESC,l.id DESC`,args);
    if(leads===null)return fail(413,'The report is too large for one export. Ask the administrator to export in smaller batches.');
    const applications=await readAllExport(db,`SELECT x.id,x.lead_id,x.destination_country,x.institution,x.programme,x.intake,x.application_status,x.visa_status,x.outcome_note,x.created_at,x.updated_at FROM crm_applications x JOIN crm_leads l ON l.id=x.lead_id LEFT JOIN users o ON o.id=l.assigned_to_user_id WHERE (${where}) ORDER BY x.created_at DESC`,args);
    const followups=await readAllExport(db,`SELECT f.lead_id,f.channel,f.notes,f.contacted_at,f.next_followup_at,f.created_by_id FROM crm_lead_followups f JOIN crm_leads l ON l.id=f.lead_id LEFT JOIN users o ON o.id=l.assigned_to_user_id WHERE (${where}) ORDER BY f.contacted_at DESC`,args);
@@ -241,7 +249,7 @@ export async function handleCrmRequest(method:string,rawPath:string,body:Dict,ct
      const rows=[cols,...items.map(item=>cols.map(col=>safeCell(item[col])))];
      XLSX.utils.book_append_sheet(workbook,XLSX.utils.aoa_to_sheet(rows),name);
    };
-   const cols=['id','full_name','phone','email','address','preferred_countries','referrer_type','referrer_display','referral_status','stage','client_status','relationship_status','closed_reason','assigned_to_user_id','last_contacted_at','next_followup_at','created_at','education_level','study_subject','target_intake','budget_band'];
+   const cols=['id','full_name','phone','email','address','preferred_countries','referrer_type','referrer_display','referral_status','stage','client_status','relationship_status','closed_reason','assigned_to_user_id','last_contacted_at','next_followup_at','created_at','shared_phone_confirmed','shared_phone_relationship','education_level','study_subject','target_intake','budget_band'];
    add('Leads',leads.filter(l=>l.relationship_status==='lead'),cols);
    add('Clients',leads.filter(l=>['active_client','on_hold','completed'].includes(String(l.relationship_status))),cols);
    add('Closed and Lost',leads.filter(l=>['closed','lost'].includes(String(l.relationship_status))),cols);
@@ -337,17 +345,17 @@ export async function handleCrmRequest(method:string,rawPath:string,body:Dict,ct
  if(path==='/api/crm/state'&&verb==='GET'){
    const rights=await delegated(db,a);
    let leads:Dict[]=[];
-   if(admin(a))leads=await rowList(db,`SELECT * FROM crm_leads ORDER BY updated_at DESC LIMIT 500`);
+   if(admin(a))leads=await rowList(db,`SELECT l.*,c.shared_phone_confirmed,c.relationship_label AS shared_phone_relationship FROM crm_leads l LEFT JOIN crm_lead_contacts c ON c.lead_id=l.id ORDER BY l.updated_at DESC LIMIT 500`);
    else if(a.kind==='office'){
-     leads=await rowList(db,`SELECT DISTINCT l.* FROM crm_leads l LEFT JOIN users o ON o.id=l.assigned_to_user_id
+     leads=await rowList(db,`SELECT DISTINCT l.*,c.shared_phone_confirmed,c.relationship_label AS shared_phone_relationship FROM crm_leads l LEFT JOIN crm_lead_contacts c ON c.lead_id=l.id LEFT JOIN users o ON o.id=l.assigned_to_user_id
        WHERE (l.referrer_type='office' AND l.referrer_id=?)
        OR l.assigned_to_user_id=? OR (?='team_manager' AND o.team=?) OR (?='team_manager' AND l.assigned_to_user_id IS NULL AND l.referral_status='pending' AND l.referrer_type='office' AND EXISTS (SELECT 1 FROM users r WHERE r.id=l.referrer_id AND r.team=?)) ORDER BY l.updated_at DESC LIMIT 350`,a.id,a.id,a.role,a.team||'',a.role,a.team||'');
      // A regular employee can view referral progress but not internal counselling notes.
      if(!admin(a)&&a.role==='employee'&&!(await delegated(db,a)).leads)
        leads=leads.map(l=>({...l,notes:null}));
-   }else leads=await rowList(db,`SELECT id,full_name,phone,email,address,preferred_countries,referrer_type,referrer_id,
-      referrer_display,referral_status,stage,client_status,last_contacted_at,next_followup_at,created_at,updated_at
-      FROM crm_leads WHERE referrer_type=? AND referrer_id=? ORDER BY updated_at DESC LIMIT 200`,a.kind,a.id);
+   }else leads=await rowList(db,`SELECT l.id,l.full_name,l.phone,l.email,l.address,l.preferred_countries,l.referrer_type,l.referrer_id,
+      l.referrer_display,l.referral_status,l.stage,l.client_status,l.last_contacted_at,l.next_followup_at,l.created_at,l.updated_at,c.shared_phone_confirmed,c.relationship_label AS shared_phone_relationship
+      FROM crm_leads l LEFT JOIN crm_lead_contacts c ON c.lead_id=l.id WHERE l.referrer_type=? AND l.referrer_id=? ORDER BY l.updated_at DESC LIMIT 200`,a.kind,a.id);
    let ids=leads.map(x=>String(x.id));
    // Referring someone does not automatically grant access to internal counselling notes.
    if(a.kind==='office'&&!admin(a)){
@@ -417,7 +425,9 @@ export async function handleCrmRequest(method:string,rawPath:string,body:Dict,ct
  if(path==='/api/crm/leads'&&verb==='POST'){
    const name=str(body.full_name,130),phone=str(body.phone,24),email=str(body.email,180),countries=str(body.preferred_countries,300);
    if(name.length<2||!validPhone(phone)||!validEmail(email))return fail(400,'Name, valid phone, and optional valid email required.');
-   if(body.consent_confirmed!==true)return fail(400,'Confirm that the individual agreed to be contacted.');
+   const consentSource=str(body.consent_source,30),consentEvidence=str(body.consent_evidence,500);
+   if(body.consent_confirmed!==true||!['website_form','in_person','phone','referral_form','email','other'].includes(consentSource)||consentEvidence.length<5)
+     return fail(400,'Confirm contact permission and record its source and evidence before submitting this referral.');
    if(a.kind!=='office'){
      const recent=await db.prepare('SELECT COUNT(*) AS n FROM crm_leads WHERE created_by_type=? AND created_by_id=? AND created_at>?')
        .bind(a.kind,a.id,Date.now()-86_400_000).first<{n:number}>();
@@ -445,17 +455,27 @@ export async function handleCrmRequest(method:string,rawPath:string,body:Dict,ct
          if(!admin(a)&&owner.team!==a.team)return fail(403,'Team Lead can assign only within their own team.');}
      }
    }
-   const existing=await db.prepare("SELECT id FROM crm_leads WHERE phone_normalized=? LIMIT 1")
-     .bind(normalizePhone(phone)).first();
-   if(existing)return fail(409,'This contact cannot be submitted as a new lead. Ask a programme manager to check the record.');
+   const normalized=normalizePhone(phone);
+   const existing=await db.prepare('SELECT lead_id FROM crm_lead_contacts WHERE phone_normalized=? LIMIT 1').bind(normalized).first();
+   const sharedConfirmed=body.shared_phone_confirmed===true;
+   const sharedRelationship=str(body.shared_phone_relationship,80);
+   if(existing&&!sharedConfirmed)return fail(409,'This phone is already associated with another student. If this is a shared parent/guardian number, confirm that below and specify the relationship.');
+   if(sharedConfirmed&&sharedRelationship.length<3)return fail(400,'Specify the relationship for a shared family/guardian phone number.');
    const id=uuid();
+   const storedPhoneKey=existing?`${normalized}:shared:${id}`:normalized;
    if(a.kind==='office'&&!assigned&&(admin(a)||a.role==='team_manager'))assigned=a.id;
-   try {await db.prepare(`INSERT INTO crm_leads(id,full_name,phone,phone_normalized,email,address,preferred_countries,referrer_type,referrer_id,referrer_display,external_reference_note,created_by_type,created_by_id,consent_confirmed_at,assigned_to_user_id,stage,client_status,notes,created_at,updated_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'New','lead',?,?,?)`)
-     .bind(id,name,phone,normalizePhone(phone),email||null,str(body.address,500)||null,countries,refType,refId,refDisplay,str(body.external_reference_note,500),a.kind,a.id,now,assigned,str(body.notes,3000),now,now).run();}
+   try {await db.batch([
+     db.prepare(`UPDATE crm_lead_contacts SET shared_phone_confirmed=1,relationship_label=COALESCE(NULLIF(relationship_label,''),'Shared family contact'),confirmed_by=?,confirmed_at=?,updated_at=? WHERE phone_normalized=?`)
+       .bind(a.id,now,now,normalized),
+     db.prepare(`INSERT INTO crm_leads(id,full_name,phone,phone_normalized,email,address,preferred_countries,referrer_type,referrer_id,referrer_display,external_reference_note,created_by_type,created_by_id,consent_confirmed_at,assigned_to_user_id,stage,client_status,notes,created_at,updated_at,consent_source,consent_evidence,consent_verified_by)
+       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'New','lead',?,?,?,?,?,?)`)
+       .bind(id,name,phone,storedPhoneKey,email||null,str(body.address,500)||null,countries,refType,refId,refDisplay,str(body.external_reference_note,500),a.kind,a.id,now,assigned,str(body.notes,3000),now,now,consentSource,consentEvidence,a.id),
+     db.prepare("INSERT INTO crm_lead_profiles(lead_id,relationship_status,updated_at) VALUES(?,'lead',?)").bind(id,now),
+     db.prepare(`INSERT INTO crm_lead_contacts(lead_id,phone_normalized,shared_phone_confirmed,relationship_label,confirmed_by,confirmed_at,created_at,updated_at)
+       VALUES(?,?,?,?,?,?,?,?)`).bind(id,normalized,sharedConfirmed?1:0,sharedConfirmed?sharedRelationship:null,sharedConfirmed?a.id:null,sharedConfirmed?now:null,now,now),
+     trailStatement(db,id,a,'created',undefined,{referrer_type:refType,referrer_id:refId,referrer_display:refDisplay,shared_phone:sharedConfirmed,shared_phone_relationship:sharedRelationship||null,consent_source:consentSource,consent_evidence:consentEvidence}),
+   ]);}
    catch {return fail(409,'Lead could not be registered, possibly because the phone already exists.');}
-   await db.prepare("INSERT OR IGNORE INTO crm_lead_profiles(lead_id,relationship_status,updated_at) VALUES(?,'lead',?)").bind(id,now).run();
-   await trail(db,id,a,'created',undefined,{referrer_type:refType,referrer_id:refId,referrer_display:refDisplay});
    return success({success:true,id});
  }
  if(path==='/api/crm/leads/review'&&verb==='PUT'){
@@ -464,10 +484,19 @@ export async function handleCrmRequest(method:string,rawPath:string,body:Dict,ct
    const lead=await db.prepare('SELECT * FROM crm_leads WHERE id=?').bind(id).first<Dict>();
    if(!lead)return fail(404,'Referral not found.');
    if(!await canManageLead(db,a,lead))return fail(403,'Only the assigned authorized manager can review this referral.');
+   if(a.kind==='office'&&((lead.created_by_type==='office'&&lead.created_by_id===a.id)||(lead.referrer_type==='office'&&lead.referrer_id===a.id)))return fail(403,'You cannot review your own referral. Another authorized manager must decide.');
    if(lead.referral_status!=='pending')return fail(409,'Referral already reviewed; use the audit workflow for changes.');
-   await db.prepare('UPDATE crm_leads SET referral_status=?,referral_reviewed_by=?,referral_reviewed_at=?,assigned_to_user_id=COALESCE(assigned_to_user_id,?),next_followup_at=CASE WHEN ?=\'approved\' AND consent_confirmed_at>0 AND next_followup_at IS NULL THEN ? ELSE next_followup_at END,updated_at=? WHERE id=? AND referral_status=\'pending\'')
-     .bind(result,a.id,now,a.kind==='office'?a.id:null,result,daysAfterDhaka(now,1),now,id).run();
-   await trail(db,id,a,'referral_'+result,{status:'pending'},{status:result},str(body.reason,500));
+   const reason=str(body.reason,500);
+   if(result==='rejected'&&reason.length<5)return fail(400,'Provide a reason of at least 5 characters when rejecting a referral.');
+   const statements=[
+     db.prepare('UPDATE crm_leads SET referral_status=?,referral_reviewed_by=?,referral_reviewed_at=?,assigned_to_user_id=COALESCE(assigned_to_user_id,?),next_followup_at=CASE WHEN ?=\'approved\' AND consent_confirmed_at>0 AND next_followup_at IS NULL THEN ? ELSE next_followup_at END,updated_at=? WHERE id=? AND referral_status=\'pending\'')
+       .bind(result,a.id,now,a.kind==='office'?a.id:null,result,daysAfterDhaka(now,1),now,id),
+     db.prepare(`INSERT INTO crm_lead_history(id,lead_id,action,old_value,new_value,note,actor_type,actor_id,created_at)
+       SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM crm_leads WHERE id=? AND referral_status=? AND referral_reviewed_by=? AND referral_reviewed_at=?)`)
+       .bind(uuid(),id,'referral_'+result,JSON.stringify({status:'pending'}),JSON.stringify({status:result}),reason,a.kind,a.id,now,id,result,a.id,now),
+   ];
+   const results=await db.batch(statements);
+   if(Number(results[0]?.meta?.changes||0)!==1)return fail(409,'Referral was reviewed by another manager. Reload and try again.');
    return success({success:true});
  }
  if(path==='/api/crm/leads/update'&&verb==='PUT'){
@@ -489,16 +518,32 @@ export async function handleCrmRequest(method:string,rawPath:string,body:Dict,ct
       next_followup_at:body.next_followup_at===undefined?lead.next_followup_at:(str(body.next_followup_at,10)||null)};
    if(!validPhone(String(updated.phone))||!validEmail(String(updated.email||''))||updated.next_followup_at&&!dateOk(String(updated.next_followup_at)))return fail(400,'Invalid phone, email or follow-up date.');
    if(updated.next_followup_at!==lead.next_followup_at&&str(body.change_reason,500).length<5)return fail(400,'Changing a scheduled contact date requires a written reason.');
-   try {await db.prepare(`UPDATE crm_leads SET full_name=?,phone=?,phone_normalized=?,email=?,address=?,preferred_countries=?,stage=?,client_status=?,assigned_to_user_id=?,notes=?,next_followup_at=?,updated_at=? WHERE id=?`)
-     .bind(updated.full_name,updated.phone,normalizePhone(String(updated.phone)),updated.email,updated.address,updated.preferred_countries,stage,clientStatus,newOwner,updated.notes,updated.next_followup_at,now,id).run();}
-   catch{return fail(409,'Another lead uses that phone number.');}
-   if(clientStatus!==lead.client_status){
-     const profile=await db.prepare('SELECT relationship_status FROM crm_lead_profiles WHERE lead_id=?').bind(id).first<{relationship_status:string}>();
-     const nextStatus=clientStatus==='archived'?'closed':clientStatus==='lead'?'lead':'active_client';
-     if(profile)await db.prepare('UPDATE crm_lead_profiles SET relationship_status=?,updated_at=?,last_reviewed_by=? WHERE lead_id=?').bind(nextStatus,now,a.id,id).run();
-   }
-   await trail(db,id,a,'updated',{stage:lead.stage,client_status:lead.client_status,assigned_to_user_id:lead.assigned_to_user_id,next_followup_at:lead.next_followup_at},
-     {stage,client_status:clientStatus,assigned_to_user_id:newOwner,next_followup_at:updated.next_followup_at},str(body.change_reason,500));
+   const oldContact=await db.prepare('SELECT * FROM crm_lead_contacts WHERE lead_id=?').bind(id).first<Dict>();
+   const normalized=normalizePhone(String(updated.phone));
+   const phoneChanged=normalized!==normalizePhone(String(lead.phone));
+   const duplicate=phoneChanged?await db.prepare('SELECT lead_id FROM crm_lead_contacts WHERE phone_normalized=? AND lead_id<>? LIMIT 1').bind(normalized,id).first():null;
+   const sharedConfirmed=phoneChanged?body.shared_phone_confirmed===true:(body.shared_phone_confirmed===true||Number(oldContact?.shared_phone_confirmed)===1);
+   const sharedRelationship=phoneChanged?str(body.shared_phone_relationship,80):(body.shared_phone_relationship!==undefined?str(body.shared_phone_relationship,80):String(oldContact?.relationship_label||''));
+   if(duplicate&&!sharedConfirmed)return fail(409,'This phone belongs to another student. Confirm a shared parent/guardian number and specify the relationship if appropriate.');
+   if(sharedConfirmed&&sharedRelationship.length<3)return fail(400,'Specify the relationship for a shared family/guardian phone number.');
+   const storedPhoneKey=phoneChanged?(duplicate?`${normalized}:shared:${id}`:normalized):String(lead.phone_normalized);
+   let updateResults;
+   try {updateResults=await db.batch([
+     db.prepare(`UPDATE crm_leads SET full_name=?,phone=?,phone_normalized=?,email=?,address=?,preferred_countries=?,stage=?,client_status=?,assigned_to_user_id=?,notes=?,next_followup_at=?,updated_at=? WHERE id=? AND updated_at=?`)
+       .bind(updated.full_name,updated.phone,storedPhoneKey,updated.email,updated.address,updated.preferred_countries,stage,clientStatus,newOwner,updated.notes,updated.next_followup_at,now,id,lead.updated_at),
+     db.prepare(`UPDATE crm_lead_contacts SET shared_phone_confirmed=1,relationship_label=COALESCE(NULLIF(relationship_label,''),'Shared family contact'),confirmed_by=?,confirmed_at=?,updated_at=? WHERE phone_normalized=? AND lead_id<>? AND ?=1 AND EXISTS(SELECT 1 FROM crm_leads WHERE id=? AND updated_at=?)`)
+       .bind(a.id,now,now,normalized,id,duplicate&&sharedConfirmed?1:0,id,now),
+     db.prepare(`INSERT INTO crm_lead_contacts(lead_id,phone_normalized,shared_phone_confirmed,relationship_label,confirmed_by,confirmed_at,created_at,updated_at)
+       SELECT ?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM crm_leads WHERE id=? AND updated_at=?)
+       ON CONFLICT(lead_id) DO UPDATE SET phone_normalized=excluded.phone_normalized,shared_phone_confirmed=excluded.shared_phone_confirmed,
+       relationship_label=excluded.relationship_label,confirmed_by=excluded.confirmed_by,confirmed_at=excluded.confirmed_at,updated_at=excluded.updated_at`)
+       .bind(id,normalized,sharedConfirmed?1:0,sharedConfirmed?sharedRelationship:null,sharedConfirmed?a.id:null,sharedConfirmed?now:null,Number(oldContact?.created_at||now),now,id,now),
+     db.prepare(`INSERT INTO crm_lead_history(id,lead_id,action,old_value,new_value,note,actor_type,actor_id,created_at)
+       SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM crm_leads WHERE id=? AND updated_at=?)`)
+       .bind(uuid(),id,'updated',JSON.stringify({stage:lead.stage,client_status:lead.client_status,assigned_to_user_id:lead.assigned_to_user_id,next_followup_at:lead.next_followup_at}),
+         JSON.stringify({stage,client_status:clientStatus,assigned_to_user_id:newOwner,next_followup_at:updated.next_followup_at}),str(body.change_reason,500),a.kind,a.id,now,id,now),
+   ]);}catch{return fail(409,'Another lead uses that phone number or the record changed.');}
+   if(Number(updateResults[0]?.meta?.changes||0)!==1)return fail(409,'Lead was updated by another manager. Reload and retry.');
    return success({success:true});
  }
  if(path==='/api/crm/followups'&&verb==='POST'){
@@ -517,13 +562,18 @@ export async function handleCrmRequest(method:string,rawPath:string,body:Dict,ct
    if(explicit&&!dateOk(explicit))return fail(400,'Invalid next follow-up date.');
    if(outcome==='rescheduled'&&!explicit)return fail(400,'Choose a new date when rescheduling.');
    const next=explicit||daysAfterDhaka(contactedAt,outcome==='connected'?3:1);
-   await db.batch([
-     db.prepare('INSERT INTO crm_lead_followups(id,lead_id,channel,notes,contacted_at,next_followup_at,created_by_type,created_by_id,created_at,contact_outcome) VALUES(?,?,?,?,?,?,?,?,?,?)')
-       .bind(uuid(),leadId,channel,notes,contactedAt,next,a.kind,a.id,now,outcome),
-     db.prepare('UPDATE crm_leads SET last_contacted_at=CASE WHEN ?=\'connected\' THEN ? ELSE last_contacted_at END,next_followup_at=?,updated_at=? WHERE id=?')
-       .bind(outcome,contactedAt,next,now,leadId)
+   const followupId=uuid();
+   const followupResults=await db.batch([
+     db.prepare(`INSERT INTO crm_lead_followups(id,lead_id,channel,notes,contacted_at,next_followup_at,created_by_type,created_by_id,created_at,contact_outcome)
+       SELECT ?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM crm_leads WHERE id=? AND referral_status='approved' AND consent_confirmed_at>0)`)
+       .bind(followupId,leadId,channel,notes,contactedAt,next,a.kind,a.id,now,outcome,leadId),
+     db.prepare('UPDATE crm_leads SET last_contacted_at=CASE WHEN ?=\'connected\' THEN ? ELSE last_contacted_at END,next_followup_at=?,updated_at=? WHERE id=? AND referral_status=\'approved\' AND consent_confirmed_at>0')
+       .bind(outcome,contactedAt,next,now,leadId),
+     db.prepare(`INSERT INTO crm_lead_history(id,lead_id,action,old_value,new_value,note,actor_type,actor_id,created_at)
+       SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM crm_leads WHERE id=? AND updated_at=?)`)
+       .bind(uuid(),leadId,'followup_'+outcome,null,JSON.stringify({followup_id:followupId,channel,contacted_at:contactedAt,next_followup_at:next}),notes.slice(0,200),a.kind,a.id,now,leadId,now),
    ]);
-   await trail(db,leadId,a,'followup_'+outcome,undefined,{channel,contacted_at:contactedAt,next_followup_at:next},notes.slice(0,200));
+   if(Number(followupResults[0]?.meta?.changes||0)!==1)return fail(409,'Lead changed or consent was withdrawn. Refresh and try again.');
    return success({success:true,next_followup_at:next});
  }
  if(path==='/api/crm/tasks'&&verb==='POST'){
@@ -552,20 +602,38 @@ export async function handleCrmRequest(method:string,rawPath:string,body:Dict,ct
    if(!task)return fail(404,'Task not found.');
    const rights=await delegated(db,a),isOwner=a.kind==='commission'&&task.agent_id===a.id;
    if(!rights.agents&&!isOwner)return fail(403,'Not allowed to edit this task.');
-   const status=str(body.status,30);
-   if(isOwner){if(str(body.proof_url,1500)&&!/^https:\/\/[^\s]+$/.test(str(body.proof_url,1500)))return fail(400,'Work proof must be a secure https:// link.');
-     if(!['in_progress','submitted'].includes(status)||!['assigned','in_progress','revision_requested'].includes(String(task.status)))return fail(403,'Agent may only progress or submit assigned work.');
-     await db.prepare('UPDATE crm_agent_tasks SET status=?,proof_url=?,agent_note=?,updated_at=? WHERE id=?')
-       .bind(status,str(body.proof_url,1500)||null,str(body.agent_note,2000),now,id).run();}
-   else{if(!['assigned','in_progress','submitted','approved','revision_requested','cancelled'].includes(status))return fail(400,'Invalid task status.');
-     if(status==='approved'&&task.status!=='submitted')return fail(409,'Agent must submit work before approval.');
-     if(status==='revision_requested'&&task.status!=='submitted')return fail(409,'Revisions require a submitted task.');
-     if(task.status==='approved'&&status!=='approved')return fail(409,'Approved work is locked to preserve history.');
-     await db.prepare('UPDATE crm_agent_tasks SET status=?,reviewer_note=?,updated_at=? WHERE id=?')
-       .bind(status,str(body.reviewer_note,1500),now,id).run();}
-   await db.prepare('INSERT INTO crm_agent_task_history(id,task_id,from_status,to_status,details,actor_type,actor_id,created_at) VALUES(?,?,?,?,?,?,?,?)')
-    .bind(uuid(),id,String(task.status),status,isOwner?str(body.agent_note,250):str(body.reviewer_note,250),a.kind,a.id,now).run();
+   const status=str(body.status,30);const now=Date.now();
+   if(isOwner){
+     const proof=str(body.proof_url,1500);
+     if(proof&&!/^https:\/\/[^\s]+$/.test(proof))return fail(400,'Work proof must be a secure https:// link.');
+     if(status==='submitted'&&!proof)return fail(400,'Attach a secure work-proof link before submitting the task.');
+     const allowed:Record<string,string[]>={assigned:['in_progress','submitted'],in_progress:['submitted'],revision_requested:['in_progress','submitted']};
+     if(!allowed[String(task.status)]?.includes(status))return fail(403,'Agent cannot make that task status transition.');
+     const note=str(body.agent_note,2000);
+     const results=await db.batch([
+       db.prepare('UPDATE crm_agent_tasks SET status=?,proof_url=?,agent_note=?,updated_at=? WHERE id=? AND status=?')
+         .bind(status,proof||null,note,now,id,task.status),
+       db.prepare(`INSERT INTO crm_agent_task_history(id,task_id,from_status,to_status,details,actor_type,actor_id,created_at)
+         SELECT ?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM crm_agent_tasks WHERE id=? AND status=? AND updated_at=?)`)
+         .bind(uuid(),id,String(task.status),status,note.slice(0,250),a.kind,a.id,now,id,status,now),
+     ]);
+     if(Number(results[0]?.meta?.changes||0)!==1)return fail(409,'Task changed. Reload and retry.');
+   }else{
+     const allowed:Record<string,string[]>={assigned:['cancelled'],in_progress:['cancelled'],submitted:['approved','revision_requested'],revision_requested:['cancelled']};
+     if(!allowed[String(task.status)]?.includes(status))return fail(409,'That task status transition is not allowed.');
+     const note=str(body.reviewer_note,1500);
+     if(['revision_requested','cancelled'].includes(status)&&note.length<5)return fail(400,'Provide a reason for requesting revisions or cancelling the task.');
+     const results=await db.batch([
+       db.prepare('UPDATE crm_agent_tasks SET status=?,reviewer_note=?,updated_at=? WHERE id=? AND status=?')
+         .bind(status,note,now,id,task.status),
+       db.prepare(`INSERT INTO crm_agent_task_history(id,task_id,from_status,to_status,details,actor_type,actor_id,created_at)
+         SELECT ?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM crm_agent_tasks WHERE id=? AND status=? AND updated_at=?)`)
+         .bind(uuid(),id,String(task.status),status,note.slice(0,250),a.kind,a.id,now,id,status,now),
+     ]);
+     if(Number(results[0]?.meta?.changes||0)!==1)return fail(409,'Task changed. Reload and retry.');
+   }
    return success({success:true});
  }
+
  return fail(404,'CRM route not found.');
 }

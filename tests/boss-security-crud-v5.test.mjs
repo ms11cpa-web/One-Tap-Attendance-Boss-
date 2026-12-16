@@ -25,14 +25,14 @@ test('employee report filters apply to all private worksheets',()=>{
  assert.match(api,/role === 'team_manager' && query\.userId/);
  assert.match(api,/Reports are limited to your own team/);
  assert.match(excel,/visibleIds\.has\(String\(r\.user_id\)\)/);
- assert.match(excel,/summary\.leaveDays \+=/);
- assert.match(excel,/work_start_time, work_end_time/);
+ assert.match(excel,/leaveDays\+=/);
+ assert.match(excel,/work_start_time,work_end_time/);
 });
 test('approvals require pending state and manager team ownership',()=>{
  assert.match(api,/Managers can approve other employees in their own team only/);
- assert.match(api,/Managers can review other members of their own team only/);
+ assert.match(api,/Managers can review other employees in their own team only/);
  assert.match(api,/Invalid leave decision/);
- assert.match(api,/AND status = 'pending'/);
+ assert.match(api,/status='pending'/);
 });
 test('ambassador tasks, edits and rewards have protected transitions',()=>{
  for(const segment of ['people/edit','people/delete','campaigns/edit','campaigns/archive','campaigns/delete','assignments/reassign','assignments/delete','reviews/correct','awards/update','awards/revoke'])
@@ -51,6 +51,6 @@ test('Super Admin cannot punch and staff see attendance by ID',()=>{
  assert.match(sidebar,/show: !isSuperAdmin/);
  assert.match(mobile,/!isSuperAdmin && <button/);
  assert.match(api,/ORDER BY employee_id ASC/);
- assert.match(api,/WHERE status = 'active' AND role <> 'super_admin'/);
- assert.match(api,/ar.attendance_date = \? AND u.role <> 'super_admin'/);
+ assert.match(api,/WHERE u\.status='active' AND u\.role<>'super_admin'/);
+ assert.match(api,/ar\.attendance_date=\? AND u\.role<>'super_admin'/);
 });

@@ -6,8 +6,9 @@ const path=require('node:path');
 const {DatabaseSync}=require('node:sqlite');
 const root=path.resolve(__dirname,'..');
 function dbBefore(){const db=new DatabaseSync(':memory:');db.exec('PRAGMA foreign_keys=ON;');
-  for(let n=1;n<=6;n++){const f=fs.readdirSync(path.join(root,'migrations')).find(x=>x.startsWith(`000${n}_`));assert.ok(f,`missing 000${n}`);db.exec(fs.readFileSync(path.join(root,'migrations',f),'utf8'));}
+  for(const f of fs.readdirSync(path.join(root,'migrations')).filter(x=>/^\d{4}_.*\.sql$/.test(x)).sort())db.exec(fs.readFileSync(path.join(root,'migrations',f),'utf8'));
   return db;}
+
 function seed(db){const now=Date.now();db.prepare('INSERT INTO users(id,employee_id,name,role,team,joining_date,password_hash) VALUES(?,?,?,?,?,?,?)').run('u1','EMP1','AG N Manager','super_admin','Management','2026-01-01','hash');
   db.prepare('INSERT INTO users(id,employee_id,name,role,team,joining_date,password_hash) VALUES(?,?,?,?,?,?,?)').run('u2','EMP2','Office Referrer','employee','General','2026-01-01','hash');
   db.prepare("INSERT INTO attendance_records(id,user_id,attendance_date,work_mode,in_time,out_time,in_timestamp,out_timestamp,in_verified,out_verified,status) VALUES(?,?,?,?,?,?,?,?,?,?,?)").run('a1','u2','2026-10-28','office','11:05','19:00',1000,2000,1,1,'present');return now;}
@@ -45,30 +46,36 @@ test('source guards one-sided IN/OUT requests and separates CRM portals',()=>{co
   assert.match(router,/ctx\.ambassadorToken/);assert.match(router,/ctx\.commissionToken/);assert.match(router,/canManageLead/);assert.match(router,/consent_confirmed/);assert.match(router,/crm_delegations/);
   assert.match(router,/referral_status==='pending'/);
 });
+function correctionUpdate(db,changeIn,changeOut){
+  const api=fs.readFileSync(path.join(root,'src/server/routes/api-handler.ts'),'utf8');
+  const correctionStart=api.indexOf("if (urlPath.startsWith('/api/corrections/')");
+  const fragment=api.slice(correctionStart);
+  const match=fragment.match(/db\.prepare\(`(UPDATE attendance_records SET[\s\S]*?WHERE id=\? AND EXISTS\([\s\S]*?)`\)\s*\.bind\(/);
+  assert.ok(match,'Expected to find the atomic correction update statement');
+  const now=Date.now(),token='approved-token',correctionId='correction-'+(changeIn?'in':'out');
+  db.prepare(`INSERT INTO attendance_corrections(id,user_id,attendance_date,correction_type,original_in_time,original_out_time,requested_in_time,requested_out_time,explanation,status,created_at,action_token)
+    VALUES(?,?,?,?,?,?,?,?,?,'approved',?,?)`).run(correctionId,'u2','2026-10-28',changeIn?'in_time':'out_time','11:05','19:00',changeIn?'11:10':null,changeOut?'19:10':null,'Verified correction evidence',now,token);
+  const args=[changeIn?'11:10':'11:05',changeOut?'19:10':'19:00','{}',changeIn?1:0,1793520000000,changeOut?1:0,1793540000000,
+    changeIn?1:0,changeOut?1:0,...Array(4).fill(changeIn?1:0),...Array(4).fill(changeOut?1:0),470,0,0,0,'present',now,'a1',correctionId,token];
+  db.prepare(match[1]).run(...args);
+}
+
 test('IN-only correction preserves existing OUT timestamp, GPS and verification',()=>{
-  const db=dbBefore();seed(db);install(db);
+  const db=dbBefore();seed(db);
   db.prepare('UPDATE attendance_records SET out_latitude=23.8,out_longitude=90.4,in_latitude=23.7,in_longitude=90.3 WHERE id=?').run('a1');
   const before=db.prepare('SELECT out_time,out_timestamp,out_latitude,out_longitude,out_verified FROM attendance_records WHERE id=?').get('a1');
-  const api=fs.readFileSync(path.join(root,'src/server/routes/api-handler.ts'),'utf8');
-  const fragment=api.slice(api.indexOf('// Only the requested side can be modified.'));
-  const match=fragment.match(/await db\.prepare\(`(UPDATE attendance_records SET[\s\S]*?)`\)\s*\.bind\(/);
-  assert.ok(match,'Expected to find correction update statement');
-  db.prepare(match[1]).run('11:10','19:00',1,1793520000000,0,1793540000000,
-    1,0,...Array(4).fill(1),...Array(4).fill(0),470,0,0,'present',Date.now(),'a1');
+  correctionUpdate(db,true,false);
   const after=db.prepare('SELECT in_time,in_verified,out_time,out_timestamp,out_latitude,out_longitude,out_verified FROM attendance_records WHERE id=?').get('a1');
   assert.equal(after.in_time,'11:10');assert.equal(after.in_verified,0);
   for(const key of Object.keys(before))assert.equal(after[key],before[key],`unchanged OUT field ${key}`);
   db.close();
 });
+
 test('OUT-only correction preserves existing IN timestamp, GPS and verification',()=>{
-  const db=dbBefore();seed(db);install(db);
+  const db=dbBefore();seed(db);
   db.prepare('UPDATE attendance_records SET out_latitude=23.8,out_longitude=90.4,in_latitude=23.7,in_longitude=90.3 WHERE id=?').run('a1');
   const before=db.prepare('SELECT in_time,in_timestamp,in_latitude,in_longitude,in_verified FROM attendance_records WHERE id=?').get('a1');
-  const api=fs.readFileSync(path.join(root,'src/server/routes/api-handler.ts'),'utf8');
-  const fragment=api.slice(api.indexOf('// Only the requested side can be modified.'));
-  const match=fragment.match(/await db\.prepare\(`(UPDATE attendance_records SET[\s\S]*?)`\)\s*\.bind\(/);
-  db.prepare(match[1]).run('11:05','19:10',0,1793520000000,1,1793540000000,
-    0,1,...Array(4).fill(0),...Array(4).fill(1),485,0,10,'present',Date.now(),'a1');
+  correctionUpdate(db,false,true);
   const after=db.prepare('SELECT in_time,in_timestamp,in_latitude,in_longitude,in_verified,out_time,out_verified FROM attendance_records WHERE id=?').get('a1');
   assert.equal(after.out_time,'19:10');assert.equal(after.out_verified,0);
   for(const key of Object.keys(before))assert.equal(after[key],before[key],`unchanged IN field ${key}`);

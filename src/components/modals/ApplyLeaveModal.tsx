@@ -22,6 +22,9 @@ export const ApplyLeaveModal: React.FC<ApplyLeaveModalProps> = ({ isOpen, onClos
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
+  const [estimate, setEstimate] = useState<{days_count:number;days_by_year:Record<string,number>;chargeable_dates:Array<{date:string;days:number}>;excluded_dates:Array<{date:string;reason:string}>}|null>(null);
+  const [estimateError, setEstimateError] = useState('');
+  const [estimateLoading, setEstimateLoading] = useState(false);
 
   useEffect(() => {
     if (isOpen) {
@@ -38,18 +41,34 @@ export const ApplyLeaveModal: React.FC<ApplyLeaveModalProps> = ({ isOpen, onClos
         .then(res => setBalances(res.balances || []))
         .catch(console.error);
 
-      const today = new Date().toISOString().split('T')[0];
+      const today = new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Dhaka',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
       setStartDate(today);
       setEndDate(today);
     }
   }, [isOpen]);
 
+  useEffect(() => {
+    if (!isOpen || !startDate || !endDate) return;
+    let active = true;
+    setEstimateLoading(true);
+    setEstimate(null);
+    setEstimateError('');
+    apiRequest<{days_count:number;days_by_year:Record<string,number>;chargeable_dates:Array<{date:string;days:number}>;excluded_dates:Array<{date:string;reason:string}>}>('/api/leaves/estimate', {
+      method: 'POST', body: JSON.stringify({ start_date: startDate, end_date: isHalfDay ? startDate : endDate, is_half_day: isHalfDay }),
+    }).then(result => { if (active) setEstimate(result); })
+      .catch(err => { if (active) { setEstimate(null); setEstimateError(err instanceof Error ? err.message : 'Unable to estimate working days.'); } })
+      .finally(() => { if (active) setEstimateLoading(false); });
+    return () => { active = false; };
+  }, [isOpen, startDate, endDate, isHalfDay]);
+
   if (!isOpen) return null;
 
   const currentBalance = balances.find(b => b.category_id === selectedCat);
-  const remainingDays = currentBalance
-    ? Math.max(0, currentBalance.allocated_days - currentBalance.used_days - currentBalance.pending_days)
-    : null;
+  const remainingDays = currentBalance && Number((currentBalance as any).requires_balance ?? 1) === 0
+    ? null
+    : currentBalance
+      ? Math.max(0, currentBalance.allocated_days - currentBalance.used_days - currentBalance.pending_days)
+      : null;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -131,7 +150,7 @@ export const ApplyLeaveModal: React.FC<ApplyLeaveModalProps> = ({ isOpen, onClos
             >
               {categories.map(c => (
                 <option key={c.id} value={c.id}>
-                  {c.name} ({c.default_days_per_year}d/yr)
+                  {c.name} ({Number((c as any).requires_balance ?? 1) === 0 ? 'no quota' : `${c.annual_entitlement_days ?? c.default_days_per_year}d/yr`})
                 </option>
               ))}
             </select>
@@ -210,6 +229,12 @@ export const ApplyLeaveModal: React.FC<ApplyLeaveModalProps> = ({ isOpen, onClos
                 />
               </div>
             )}
+          </div>
+
+          <div className="rounded-2xl border border-slate-200 bg-slate-50 p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2"><span className="text-xs font-bold text-slate-800">Working-day deduction preview</span>{estimateLoading ? <span className="text-[10px] text-slate-500">Calculating…</span> : estimate && <span className="text-sm font-black text-teal-700">{estimate.days_count} day(s)</span>}</div>
+            {estimateError && <p className="text-[11px] text-rose-700">{estimateError}</p>}
+            {estimate && <><p className="text-[10px] text-slate-500">Year breakdown: {Object.entries(estimate.days_by_year).map(([year,days])=>`${year}: ${days}`).join(' · ')}. Only chargeable working days are deducted. Weekly offs and full-day company holidays are excluded under the current policy.</p><div className="flex flex-wrap gap-1">{estimate.chargeable_dates.slice(0,14).map(item=><span key={item.date} className="rounded-md bg-white border px-2 py-1 text-[10px] text-slate-700">{item.date}{item.days===0.5?' · ½ day':''}</span>)}{estimate.chargeable_dates.length>14&&<span className="text-[10px] text-slate-500">+{estimate.chargeable_dates.length-14} more</span>}</div>{estimate.excluded_dates.length>0&&<div className="text-[10px] text-slate-500">Excluded ({estimate.excluded_dates.length}): {estimate.excluded_dates.slice(0,8).map(item=>`${item.date} (${item.reason})`).join(' · ')}{estimate.excluded_dates.length>8?' · …':''}</div>}</>}
           </div>
 
           {/* Reason */}

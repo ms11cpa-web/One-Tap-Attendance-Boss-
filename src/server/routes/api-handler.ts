@@ -1,4 +1,4 @@
-import { D1DatabaseLike } from '../db/types.ts';
+import type { D1DatabaseLike } from '../db/types.ts';
 import { hashPassword, verifyPassword, generateSessionToken } from '../auth/crypto.ts';
 import { generateRecoveryCodes, hashRecoveryCode, normalizeRecoveryCode } from '../auth/recovery.ts';
 import {
@@ -15,6 +15,7 @@ import { verifyLocationGeofence } from '../utils/geo.ts';
 import { generateBossExcelWorkbook } from '../reports/excel.ts';
 import { closePreviousOpenShifts } from '../utils/attendance-rollover.ts';
 import { applyManualAttendanceUpdate, validateAttendanceAdjustment, type ManualAttendanceInput } from '../utils/manual-attendance.ts';
+import { calculateLeaveBreakdown, calculateLeaveDetails, calculateProratedEntitlement, ensureLeaveBalances, getEmployeeSchedule, getHolidaysInRange, getLeavePolicy, isValidDateString, parseDaysByYear, parseWeeklyHolidays, getEmployeeScheduleTimeline, getHalfDaySchedule, type DateBreakdown } from '../utils/workforce.ts';
 
 export const REMEMBER_IDLE_MS = 20 * 24 * 60 * 60 * 1000;
 export const SHORT_SESSION_MS = 12 * 60 * 60 * 1000;
@@ -36,6 +37,7 @@ export interface UserSession {
   manager_id: string | null;
   status: string;
   joining_date: string;
+  employment_end_date?: string | null;
 }
 
 export async function getUserFromSession(
@@ -48,7 +50,7 @@ export async function getUserFromSession(
   const sessionRow = await db
     .prepare(
       `SELECT s.user_id, s.expires_at, u.id, u.employee_id, u.name, u.email,
-              u.phone, u.role, u.team, u.designation, u.manager_id, u.status, u.joining_date
+              u.phone, u.role, u.team, u.designation, u.manager_id, u.status, u.joining_date, u.employment_end_date
        FROM sessions s
        JOIN users u ON s.user_id = u.id
        WHERE (s.id = ? OR s.id = ?) AND s.expires_at > ?`
@@ -59,6 +61,8 @@ export async function getUserFromSession(
   if (!sessionRow || sessionRow.status !== 'active') {
     return null;
   }
+  const currentDate = getDhakaDateString();
+  if (String(sessionRow.joining_date) > currentDate || (sessionRow.employment_end_date && String(sessionRow.employment_end_date) < currentDate)) return null;
 
   return {
     id: String(sessionRow.id),
@@ -72,6 +76,7 @@ export async function getUserFromSession(
     manager_id: sessionRow.manager_id ? String(sessionRow.manager_id) : null,
     status: String(sessionRow.status),
     joining_date: String(sessionRow.joining_date),
+    employment_end_date: sessionRow.employment_end_date ? String(sessionRow.employment_end_date) : null,
   };
 }
 
@@ -162,6 +167,10 @@ export async function handleApiRequest(
       await recordFailure();
       return { status: 401, data: { error: 'Invalid Employee ID or password.' } };
     }
+    const loginDate = getDhakaDateString();
+    if (String(userRow.joining_date || '0000-00-00') > loginDate || (userRow.employment_end_date && String(userRow.employment_end_date) < loginDate)) {
+      return { status: 403, data: { error: 'This account is outside its active employment dates. Contact HR.' } };
+    }
 
     await db.prepare('DELETE FROM office_login_attempts WHERE employee_id=?').bind(loginKey).run();
     const rememberDevice = body.remember_device === true;
@@ -188,6 +197,7 @@ export async function handleApiRequest(
         manager_id: null,
         status: 'active',
         joining_date: String(userRow.joining_date),
+        employment_end_date: userRow.employment_end_date ? String(userRow.employment_end_date) : null,
       },
       'LOGIN',
       'auth',
@@ -216,6 +226,7 @@ export async function handleApiRequest(
           team: userRow.team,
           designation: userRow.designation,
           joining_date: userRow.joining_date,
+          employment_end_date: userRow.employment_end_date || null,
         },
       },
     };
@@ -409,9 +420,9 @@ export async function handleApiRequest(
       .bind(todayDateStr, todayDateStr)
       .first();
 
-    // Check if today is weekly off
-    const weeklyOffList: string[] = JSON.parse(String(settings.weekly_holidays || '[]'));
-    const isWeeklyOff = weeklyOffList.includes(dayOfWeek);
+    // Check the employee's assigned weekly schedule (falling back to office policy).
+    const employeeSchedule = await getEmployeeSchedule(db,user.id);
+    const isWeeklyOff = employeeSchedule.weeklyHolidays.includes(dayOfWeek);
 
     return {
       status: 200,
@@ -451,6 +462,18 @@ export async function handleApiRequest(
       grace_period_minutes: 15,
     };
 
+    const schedule = await getEmployeeSchedule(db, user.id);
+    if (todayDateStr < user.joining_date || (user.employment_end_date && todayDateStr > user.employment_end_date)) {
+      return { status: 403, data: { error: 'Attendance is unavailable outside your employment dates.' } };
+    }
+    const approvedLeave=await db.prepare(`SELECT id,is_half_day,half_day_type FROM leave_requests WHERE user_id=? AND status='approved' AND start_date<=? AND end_date>=? LIMIT 1`)
+      .bind(user.id,todayDateStr,todayDateStr).first<{id:string;is_half_day:number;half_day_type?:'first_half'|'second_half'|null}>();
+    if(approvedLeave&&Number(approvedLeave.is_half_day)!==1)return {status:409,data:{error:'You have full-day approved leave for today and cannot punch in. Contact HR if the leave record is incorrect.'}};
+    const halfDayWindow=approvedLeave?getHalfDaySchedule(schedule,approvedLeave.half_day_type==='second_half'?'second_half':'first_half'):null;
+    const attendanceStart=halfDayWindow?.startTime||schedule.workStartTime;
+    const attendanceEnd=halfDayWindow?.endTime||schedule.workEndTime;
+    const attendanceScheduledMinutes=halfDayWindow?.scheduledMinutes||schedule.scheduledDurationMinutes;
+
     // A forgotten OUT from a previous date is recorded as missing_out, not
     // treated as an active shift on the new calendar day.
     await closePreviousOpenShifts(db, todayDateStr, user.id);
@@ -461,11 +484,11 @@ export async function handleApiRequest(
       .bind(user.id, todayDateStr)
       .first<Record<string, unknown>>();
 
-    if (existing && existing.in_time) {
+    if (existing) {
       return {
         status: 400,
         data: {
-          error: `Office IN has already been marked for today at ${existing.in_time}. Duplicate entries are prohibited.`,
+          error: `An attendance record already exists for today${existing.in_time ? ` at ${existing.in_time}` : ''}. Ask HR to correct it instead of creating a duplicate.`,
         },
       };
     }
@@ -523,20 +546,22 @@ export async function handleApiRequest(
     // Trusted server time in Asia/Dhaka
     const inTime = getDhakaTimeString();
     const inTimestamp = Date.now();
-    const lateMinutes = calculateLateness(
-      inTime,
-      String(settings.work_start_time || '11:00'),
-      Number(settings.grace_period_minutes) || 15
-    );
+    const lateMinutes = calculateLateness(inTime, attendanceStart, schedule.gracePeriodMinutes);
 
     const initialStatus = lateMinutes > 0 ? 'late' : 'present';
     const recordId = 'att_' + user.id + '_' + todayDateStr.replace(/-/g, '');
 
     const scheduleSnapshot = JSON.stringify({
-      work_start_time: settings.work_start_time,
-      work_end_time: settings.work_end_time,
-      grace_period_minutes: settings.grace_period_minutes,
-      scheduled_duration_minutes: settings.scheduled_duration_minutes,
+      work_start_time: schedule.workStartTime,
+      work_end_time: schedule.workEndTime,
+      grace_period_minutes: schedule.gracePeriodMinutes,
+      scheduled_duration_minutes: schedule.scheduledDurationMinutes,
+      half_day_hours: schedule.halfDayHours,
+      weekly_holidays: schedule.weeklyHolidays,
+      attendance_start_time: attendanceStart,
+      attendance_end_time: attendanceEnd,
+      attendance_scheduled_duration_minutes: attendanceScheduledMinutes,
+      half_day_leave_type: approvedLeave ? String(approvedLeave.half_day_type||'first_half') : null,
     });
 
     try {
@@ -546,7 +571,7 @@ export async function handleApiRequest(
             id, user_id, attendance_date, work_mode, in_time, in_timestamp,
             in_latitude, in_longitude, in_distance_meters, in_accuracy_meters,
             in_verified, late_minutes, status, schedule_snapshot, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .bind(
           recordId,
@@ -557,8 +582,9 @@ export async function handleApiRequest(
           inTimestamp,
           workMode === 'office' ? userLat : null,
           workMode === 'office' ? userLon : null,
-          distanceMeters,
-          accuracyMeters,
+          workMode === 'office' ? distanceMeters : null,
+          workMode === 'office' ? accuracyMeters : null,
+          workMode === 'office' ? 1 : 0,
           lateMinutes,
           initialStatus,
           scheduleSnapshot,
@@ -673,13 +699,20 @@ export async function handleApiRequest(
     if (!Number.isFinite(elapsedMs) || elapsedMs < 0 || elapsedMs > 24 * 3600_000)
       return {status:400,data:{error:'This shift needs an attendance correction: missing or invalid IN timestamp, or more than 24 hours elapsed.'}};
     const totalDurationMinutes = Math.floor(elapsedMs / 60_000);
-    const extraMinutes = calculateExtraMinutes(outTime, String(settings.work_end_time || '19:00'));
-    const scheduledTotal = Number(settings.scheduled_duration_minutes) || 480;
+    const currentSchedule = await getEmployeeSchedule(db, user.id);
+    let savedSchedule: Record<string, unknown> = {};
+    try { savedSchedule = JSON.parse(String(existing.schedule_snapshot || '{}')); } catch { savedSchedule = {}; }
+    const scheduledEnd = String(savedSchedule.attendance_end_time || savedSchedule.work_end_time || currentSchedule.workEndTime);
+    const scheduledTotal = Number(savedSchedule.attendance_scheduled_duration_minutes ?? savedSchedule.scheduled_duration_minutes ?? currentSchedule.scheduledDurationMinutes);
+    const hasApprovedHalfDayLeave=Boolean(savedSchedule.half_day_leave_type);
+    const halfDayThreshold = Math.max(0.5, Number(savedSchedule.half_day_hours ?? currentSchedule.halfDayHours)) * 60;
+    const extraMinutes = outTime < String(existing.in_time) ? Math.max(0,totalDurationMinutes-scheduledTotal) : calculateExtraMinutes(outTime, scheduledEnd);
     const shortfallMinutes = Math.max(0, scheduledTotal - totalDurationMinutes);
 
-    // Determine final daily status
+    // Use the schedule snapshot captured at clock-in, not policy settings that
+    // may have changed during the employee's shift.
     let finalStatus = existing.status;
-    if (totalDurationMinutes < 240) {
+    if (hasApprovedHalfDayLeave || totalDurationMinutes < halfDayThreshold) {
       finalStatus = 'half_day';
     } else if (existing.late_minutes && Number(existing.late_minutes) > 0) {
       finalStatus = 'late';
@@ -687,30 +720,26 @@ export async function handleApiRequest(
       finalStatus = 'present';
     }
 
-    await db
-      .prepare(
-        `UPDATE attendance_records
-         SET out_time = ?, out_timestamp = ?, out_latitude = ?, out_longitude = ?,
-             out_distance_meters = ?, out_accuracy_meters = ?, out_verified = 1,
-             total_duration_minutes = ?, extra_minutes = ?, shortfall_minutes = ?,
-             status = ?, updated_at = ?
-         WHERE id = ?`
-      )
-      .bind(
-        outTime,
-        outTimestamp,
-        workMode === 'office' ? userLat : null,
-        workMode === 'office' ? userLon : null,
-        distanceMeters,
-        accuracyMeters,
-        totalDurationMinutes,
-        extraMinutes,
-        shortfallMinutes,
-        finalStatus,
-        Date.now(),
-        existing.id
-      )
-      .run();
+    const punchOutNow=Date.now();
+    const overtimePolicyRow=await db.prepare("SELECT overtime_policy FROM office_settings WHERE id='default'").first<{overtime_policy:string}>();
+    const autoApproveOvertime=overtimePolicyRow?.overtime_policy==='auto_approve';
+    const overtimeStatement=extraMinutes>0
+      ? db.prepare(`INSERT INTO overtime_requests(id,user_id,attendance_record_id,attendance_date,requested_minutes,approved_minutes,reason,status,reviewed_by,action_reason,submitted_at,reviewed_at,created_at,updated_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(attendance_record_id) DO UPDATE SET requested_minutes=excluded.requested_minutes,
+          approved_minutes=excluded.approved_minutes,status=excluded.status,reviewed_by=excluded.reviewed_by,action_reason=excluded.action_reason,reviewed_at=excluded.reviewed_at,updated_at=excluded.updated_at`)
+          .bind('ot_'+crypto.randomUUID(),user.id,existing.id,todayDateStr,extraMinutes,autoApproveOvertime?extraMinutes:0,'',autoApproveOvertime?'approved':'pending',autoApproveOvertime?'System':null,autoApproveOvertime?'Automatically approved by office overtime policy.':null,punchOutNow,autoApproveOvertime?punchOutNow:null,punchOutNow,punchOutNow)
+      : db.prepare("UPDATE overtime_requests SET status='cancelled',approved_minutes=0,action_reason='No overtime remains after attendance calculation.',updated_at=? WHERE attendance_record_id=? AND status IN ('pending','approved')")
+          .bind(punchOutNow,existing.id);
+    try{await db.batch([
+      db.prepare(`UPDATE attendance_records SET out_time = ?, out_timestamp = ?, out_latitude = ?, out_longitude = ?,
+        out_distance_meters = ?, out_accuracy_meters = ?, out_verified = ?, total_duration_minutes = ?, extra_minutes = ?, shortfall_minutes = ?,
+        status = ?, updated_at = ? WHERE id = ?`)
+        .bind(outTime,outTimestamp,workMode==='office'?userLat:null,workMode==='office'?userLon:null,
+          workMode==='office'?distanceMeters:null,workMode==='office'?accuracyMeters:null,workMode==='office'?1:0,
+          totalDurationMinutes,extraMinutes,shortfallMinutes,finalStatus,punchOutNow,existing.id),
+      overtimeStatement,
+    ]);}catch(error){return {status:409,data:{error:error instanceof Error?error.message:'Unable to finalize attendance and overtime.'}};}
+
 
     await logAudit(
       db,
@@ -802,16 +831,14 @@ export async function handleApiRequest(
       return { status: 403, data: { error: 'Calendar access is limited to your team.' } };
     }
 
-    const yearMonth = query.month || todayDateStr.substring(0, 7); // e.g. "2026-10"
+    const yearMonth = query.month || todayDateStr.substring(0, 7);
+    if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(yearMonth))return {status:400,data:{error:'Invalid calendar month.'}};
     const startDate = `${yearMonth}-01`;
     const [y, m] = yearMonth.split('-').map(Number);
     const lastDayOfMonth = new Date(Date.UTC(y, m, 0)).getUTCDate();
     const endDate = `${yearMonth}-${String(lastDayOfMonth).padStart(2, '0')}`;
 
-    const settings = (await db.prepare(`SELECT weekly_holidays FROM office_settings WHERE id = 'default'`).first<Record<string, unknown>>()) || {
-      weekly_holidays: '["Friday","Saturday"]',
-    };
-    const weeklyHolidays: string[] = JSON.parse(String(settings.weekly_holidays || '[]'));
+    const employeeScheduleTimeline = await getEmployeeScheduleTimeline(db,targetUserId);
 
     // Fetch attendance for month
     const attList = (await db
@@ -847,37 +874,31 @@ export async function handleApiRequest(
       const isPast = dayDateStr < todayDateStr;
       const isToday = dayDateStr === todayDateStr;
       const isFuture = dayDateStr > todayDateStr;
-      const isEmployed = dayDateStr >= joiningDate;
+      const employmentEndDate = targetUser.employment_end_date ? String(targetUser.employment_end_date) : targetUser.status === 'inactive' ? todayDateStr : null;
+      const isEmployed = dayDateStr >= joiningDate && (!employmentEndDate || dayDateStr <= employmentEndDate);
 
       const att = attMap.get(dayDateStr);
       const hol = holidayList.find(h =>
         dayDateStr >= String(h.date) && dayDateStr <= String(h.end_date || h.date)
       );
-      const isWeeklyOff = weeklyHolidays.includes(dayName);
+      const isWeeklyOff = employeeScheduleTimeline.forDate(dayDateStr).weeklyHolidays.includes(dayName);
 
       // Check leave
       const leave = leaveList.find(l => dayDateStr >= String(l.start_date) && dayDateStr <= String(l.end_date));
 
-      let dayStatus: 'present' | 'late' | 'remote' | 'half_day' | 'leave' | 'holiday' | 'weekly_off' | 'missing_out' | 'absent' | 'future' | 'not_employed' = 'future';
+      let dayStatus: 'present' | 'late' | 'remote' | 'half_day' | 'leave' | 'holiday' | 'weekly_off' | 'missing_out' | 'absent' | 'future' | 'pending' | 'not_employed' = 'future';
       let title = '';
 
       if (!isEmployed) {
         dayStatus = 'not_employed';
-        title = 'Before Joining Date';
-      } else if (isFuture) {
-        if (hol) {
-          dayStatus = 'holiday';
-          title = String(hol.name);
-        } else if (isWeeklyOff) {
-          dayStatus = 'weekly_off';
-          title = 'Weekly Off';
-        } else {
-          dayStatus = 'future';
-        }
+        title = dayDateStr < joiningDate ? 'Before Joining Date' : 'After Employment End Date';
       } else if (att) {
         if (att.out_time === null && !isToday) {
           dayStatus = 'missing_out';
-          title = 'Missing OUT';
+          title = leave&&Number(leave.is_half_day)===1 ? `Missing OUT · ${leave.category_name} half-day leave` : 'Missing OUT';
+        } else if (leave&&Number(leave.is_half_day)===1) {
+          dayStatus = 'half_day';
+          title = `${att.work_mode==='remote'?'Remote work':'Attendance'} + ${leave.category_name} (Half Day Leave)`;
         } else if (att.work_mode === 'remote') {
           dayStatus = 'remote';
           title = 'Remote Work';
@@ -892,18 +913,21 @@ export async function handleApiRequest(
           title = 'Present';
         }
       } else if (leave) {
-        dayStatus = 'leave';
+        dayStatus = Number(leave.is_half_day)===1 ? 'half_day' : 'leave';
         title = `${leave.category_name} (${leave.is_half_day ? 'Half Day' : 'Full Day'})`;
       } else if (hol) {
-        dayStatus = 'holiday';
-        title = String(hol.name);
+        dayStatus = Number(hol.is_full_day ?? 1) === 1 ? 'holiday' : 'half_day';
+        title = Number(hol.is_full_day ?? 1) === 1 ? String(hol.name) : `Half-day holiday: ${String(hol.name)}`;
       } else if (isWeeklyOff) {
         dayStatus = 'weekly_off';
         title = 'Weekly Off';
+      } else if (isFuture) {
+        dayStatus = 'future';
+        title = 'Upcoming Working Day';
       } else {
-        // Active employee, past date, no attendance, no leave, not holiday, not weekend
-        dayStatus = isToday ? 'present' : 'absent';
-        title = isToday ? 'Pending Punch-in' : 'Absent';
+        // Active employee, past date, no attendance, no leave, not holiday, not weekly off.
+        dayStatus = isToday ? 'pending' : 'absent';
+        title = isToday ? 'Awaiting Punch-in' : 'Absent';
       }
 
       days.push({
@@ -926,6 +950,14 @@ export async function handleApiRequest(
         days,
       },
     };
+  }
+
+  if(urlPath==='/api/attendance/policy'&&normalizedMethod==='GET'){
+    const [schedule,settings]=await Promise.all([
+      getEmployeeSchedule(db,user.id),
+      db.prepare("SELECT permitted_radius_meters AS gps_radius_meters,max_gps_accuracy_meters FROM office_settings WHERE id='default'").first<{gps_radius_meters:number;max_gps_accuracy_meters:number}>(),
+    ]);
+    return {status:200,data:{schedule,gps_radius_meters:Number(settings?.gps_radius_meters??300),max_gps_accuracy_meters:Number(settings?.max_gps_accuracy_meters??100)}};
   }
 
   // -------------------------------------------------------------
@@ -951,6 +983,9 @@ export async function handleApiRequest(
       personalMinutes += Number(p.total_duration_minutes) || 0;
     }
 
+    // Ensure the current year's balances exist before showing them. This also
+    // makes the first January visit initialize balances for existing employees.
+    await ensureLeaveBalances(db,user.id,Number(todayDateStr.slice(0,4)),user.joining_date);
     // Leave balances for current user
     const leaveBalances = (await db
       .prepare(`
@@ -959,55 +994,67 @@ export async function handleApiRequest(
         JOIN leave_categories lc ON lb.category_id = lc.id
         WHERE lb.user_id = ? AND lb.year = ?
       `)
-      .bind(user.id, new Date().getFullYear())
+      .bind(user.id, Number(todayDateStr.slice(0,4)))
       .all<Record<string, unknown>>()).results || [];
 
     // Admin / Manager Company-wide Stats
     let companySummary = null;
     if (user.role !== 'employee') {
       const managerView = user.role === 'team_manager';
-      const activeEmpCount = await db
-        .prepare(`SELECT COUNT(*) as count FROM users WHERE status = 'active' AND role <> 'super_admin' ${managerView?'AND team=?':''}`)
-        .bind(...(managerView?[user.team]:[])).first<{ count: number }>();
-
-      // Attendance today (manager views are scoped to their own team).
-      const todayAtt = (await db
-        .prepare(`SELECT ar.* FROM attendance_records ar JOIN users u ON u.id = ar.user_id
-          WHERE ar.attendance_date = ? AND u.role <> 'super_admin' AND u.status='active' ${managerView?'AND u.team=?':''}`)
-        .bind(todayDateStr,...(managerView?[user.team]:[]))
-        .all<Record<string, unknown>>()).results || [];
-
-      const officeToday = todayAtt.filter(r => r.work_mode === 'office').length;
-      const remoteToday = todayAtt.filter(r => r.work_mode === 'remote').length;
-      const lateToday = todayAtt.filter(r => Number(r.late_minutes) > 0).length;
-      const missingCheckout = todayAtt.filter(r => r.in_time && !r.out_time).length;
-
-      // Leaves today
-      const onLeaveToday = await db
-        .prepare(`SELECT COUNT(DISTINCT u.id) as count FROM leave_requests lr JOIN users u ON u.id = lr.user_id
-          WHERE lr.status='approved' AND lr.start_date<=? AND lr.end_date>=? AND u.role<>'super_admin' AND u.status='active' ${managerView?'AND u.team=?':''}`)
-        .bind(todayDateStr,todayDateStr,...(managerView?[user.team]:[])).first<{count:number}>();
-
-      // Pending Approvals; manager counts exclude their own requests.
-      const teamScope = managerView ? "JOIN users u ON u.id=r.user_id WHERE r.status='pending' AND u.team=? AND u.id<>?" : "WHERE r.status='pending'";
-      const pendingParams = managerView ? [user.team,user.id] : [];
-      const pendingLeave = await db.prepare(`SELECT COUNT(*) AS count FROM leave_requests r ${teamScope}`).bind(...pendingParams).first<{count:number}>();
-      const pendingRemote = await db.prepare(`SELECT COUNT(*) AS count FROM remote_requests r ${teamScope}`).bind(...pendingParams).first<{count:number}>();
-      const pendingCorrections = await db.prepare(`SELECT COUNT(*) AS count FROM attendance_corrections r ${teamScope}`).bind(...pendingParams).first<{count:number}>();
-
-      const totalActive = activeEmpCount ? activeEmpCount.count : 0;
-      const presentCount = todayAtt.length;
-      const leaveCount = onLeaveToday ? onLeaveToday.count : 0;
-      const absentCount = Math.max(0, totalActive - presentCount - leaveCount);
+      const employeeRows = (await db.prepare(`SELECT u.id,u.team,u.joining_date,u.employment_end_date,ews.weekly_holidays_json
+        FROM users u LEFT JOIN employee_work_schedules ews ON ews.user_id=u.id
+        WHERE u.status='active' AND u.role<>'super_admin' ${managerView?'AND u.team=?':''}`)
+        .bind(...(managerView?[user.team]:[])).all<Record<string,unknown>>()).results || [];
+      const eligibleEmployees=employeeRows.filter(row=>String(row.joining_date)<=todayDateStr&&(!row.employment_end_date||String(row.employment_end_date)>=todayDateStr));
+      const todayAtt = (await db.prepare(`SELECT ar.* FROM attendance_records ar JOIN users u ON u.id=ar.user_id
+        WHERE ar.attendance_date=? AND u.role<>'super_admin' AND u.status='active' AND u.joining_date<=? AND (u.employment_end_date IS NULL OR u.employment_end_date>=?) ${managerView?'AND u.team=?':''}`)
+        .bind(todayDateStr,todayDateStr,todayDateStr,...(managerView?[user.team]:[])).all<Record<string,unknown>>()).results || [];
+      const attendanceByUser=new Map(todayAtt.map(row=>[String(row.user_id),row]));
+      const todayLeaves=(await db.prepare(`SELECT lr.user_id,lr.is_half_day FROM leave_requests lr JOIN users u ON u.id=lr.user_id
+        WHERE lr.status='approved' AND lr.start_date<=? AND lr.end_date>=? AND u.role<>'super_admin' AND u.status='active' AND u.joining_date<=? AND (u.employment_end_date IS NULL OR u.employment_end_date>=?) ${managerView?'AND u.team=?':''}`)
+        .bind(todayDateStr,todayDateStr,todayDateStr,todayDateStr,...(managerView?[user.team]:[])).all<Record<string,unknown>>()).results || [];
+      const leaveByUser=new Map(todayLeaves.map(row=>[String(row.user_id),row]));
+      const todayHoliday=await db.prepare(`SELECT id,is_full_day FROM holidays WHERE date<=? AND COALESCE(end_date,date)>=? LIMIT 1`)
+        .bind(todayDateStr,todayDateStr).first<{id:string;is_full_day:number}>();
+      const fullDayHoliday=Boolean(todayHoliday&&Number(todayHoliday.is_full_day)===1);
+      const workingEmployeeIds:string[]=[];
+      for(const row of eligibleEmployees){
+        const schedule=await getEmployeeSchedule(db,String(row.id),todayDateStr);
+        if(!fullDayHoliday&&!schedule.weeklyHolidays.includes(dayOfWeek))workingEmployeeIds.push(String(row.id));
+      }
+      const officeToday=todayAtt.filter(row=>row.work_mode==='office').length;
+      const remoteToday=todayAtt.filter(row=>row.work_mode==='remote').length;
+      const lateToday=todayAtt.filter(row=>Number(row.late_minutes)>0).length;
+      const missingCheckout=todayAtt.filter(row=>row.in_time&&!row.out_time).length;
+      const halfDayLeaveIds=new Set(todayLeaves.filter(row=>Number(row.is_half_day)===1).map(row=>String(row.user_id)));
+      const halfDayAttendanceIds=new Set(todayAtt.filter(row=>String(row.status)==='half_day'||halfDayLeaveIds.has(String(row.user_id))).map(row=>String(row.user_id)));
+      const halfDayIds=new Set([...halfDayLeaveIds,...halfDayAttendanceIds]);
+      const onLeaveCount=todayLeaves.filter(row=>Number(row.is_half_day)!==1).length;
+      const presentCount=todayAtt.filter(row=>!halfDayAttendanceIds.has(String(row.user_id))).length;
+      const workingIdSet=new Set(workingEmployeeIds);
+      const fullDayLeaveUnits=todayLeaves.filter(row=>Number(row.is_half_day)!==1&&workingIdSet.has(String(row.user_id))).length;
+      const halfDayLeaveUnits=[...halfDayLeaveIds].filter(id=>workingIdSet.has(id)).length*0.5;
+      const scheduledUnits=Math.max(0,workingEmployeeIds.length*(todayHoliday&&Number(todayHoliday.is_full_day)===0?0.5:1)-fullDayLeaveUnits-halfDayLeaveUnits);
+      const absentCount=workingEmployeeIds.filter(id=>!attendanceByUser.has(id)&&!leaveByUser.has(id)).length;
+      const pendingParams=managerView?[user.team,user.id]:[];
+      const teamScope=managerView?"JOIN users u ON u.id=r.user_id WHERE r.status='pending' AND u.team=? AND u.id<>?":"WHERE r.status='pending'";
+      const pendingLeave=await db.prepare(`SELECT COUNT(*) AS count FROM leave_requests r ${teamScope}`).bind(...pendingParams).first<{count:number}>();
+      const pendingRemote=await db.prepare(`SELECT COUNT(*) AS count FROM remote_requests r ${teamScope}`).bind(...pendingParams).first<{count:number}>();
+      const pendingCorrections=await db.prepare(`SELECT COUNT(*) AS count FROM attendance_corrections r ${teamScope}`).bind(...pendingParams).first<{count:number}>();
+      const totalActive=eligibleEmployees.length;
+      const leaveCount=onLeaveCount;
+      const attendanceRate=scheduledUnits>0?Math.min(100,Math.round(((presentCount+halfDayAttendanceIds.size*0.5)/scheduledUnits)*100)):0;
 
       companySummary = {
         totalEmployees: totalActive,
         presentToday: presentCount,
+        halfDayToday: halfDayIds.size,
+        attendanceRate,
         officeAttendees: officeToday,
         remoteAttendees: remoteToday,
         lateArrivals: lateToday,
         onLeave: leaveCount,
-        absentToday: absentCount,
+        absentToday: fullDayHoliday ? 0 : absentCount,
         missingCheckouts: missingCheckout,
         pendingApprovals: {
           leave: pendingLeave ? pendingLeave.count : 0,
@@ -1054,7 +1101,7 @@ export async function handleApiRequest(
     }
 
     sql += ' ORDER BY r.request_date DESC LIMIT 100';
-    const list = await db.prepare(sql).bind(...params).all();
+    const list = await db.prepare(sql).bind(...params).all<Record<string, unknown>>();
 
     return { status: 200, data: { requests: list.results || [] } };
   }
@@ -1063,9 +1110,18 @@ export async function handleApiRequest(
     const requestDate = String(body.request_date || '').trim();
     const reason = String(body.reason || '').trim();
 
-    if (!requestDate) {
-      return { status: 400, data: { error: 'Please choose a date for remote work.' } };
+    if (!isValidDateString(requestDate) || requestDate < todayDateStr || reason.length < 3) {
+      return { status: 400, data: { error: 'Choose today or a future remote-work date and provide a reason of at least 3 characters.' } };
     }
+    const employee = await db.prepare('SELECT status,joining_date,employment_end_date FROM users WHERE id=?').bind(user.id)
+      .first<{status:string;joining_date:string;employment_end_date?:string|null}>();
+    if (!employee || employee.status !== 'active' || requestDate < employee.joining_date || (employee.employment_end_date && requestDate > employee.employment_end_date))
+      return { status: 400, data: { error: 'Remote-work date must fall within your active employment period.' } };
+    const leaveConflict = await db.prepare(`SELECT id FROM leave_requests WHERE user_id=? AND status IN ('pending','approved')
+      AND start_date<=? AND end_date>=? LIMIT 1`).bind(user.id,requestDate,requestDate).first();
+    if (leaveConflict) return { status: 409, data: { error: 'A pending or approved leave request already exists for this date.' } };
+    const attendanceConflict=await db.prepare('SELECT id FROM attendance_records WHERE user_id=? AND attendance_date=? LIMIT 1').bind(user.id,requestDate).first();
+    if(attendanceConflict)return {status:409,data:{error:'Attendance is already recorded for this date. Remote work must be approved before clock-in.'}};
 
     // Check duplicate
     const existing = await db
@@ -1102,12 +1158,24 @@ export async function handleApiRequest(
     if (action !== 'approved' && action !== 'rejected') {
       return { status: 400, data: { error: 'Invalid action.' } };
     }
+    if (action === 'rejected' && !actionReason.trim()) return {status:400,data:{error:'Provide a reason when rejecting a remote-work request.'}};
 
-    const request = await db.prepare(`SELECT r.status,r.user_id,u.team FROM remote_requests r JOIN users u ON u.id=r.user_id WHERE r.id=?`).bind(id).first<{status:string;user_id:string;team:string}>();
-    if (!request) return { status:404,data:{error:'Remote work request not found.'} };
-    if (user.role === 'team_manager' && (request.team !== user.team || request.user_id === user.id))
+    const request = await db.prepare(`SELECT r.status,r.user_id,r.request_date,u.team,u.status AS employee_status,u.joining_date,u.employment_end_date
+      FROM remote_requests r JOIN users u ON u.id=r.user_id WHERE r.id=?`).bind(id).first<{status:string;user_id:string;request_date:string;team:string;employee_status:string;joining_date:string;employment_end_date?:string|null}>();
+    if (!request) return {status:404,data:{error:'Remote work request not found.'}};
+    if (request.user_id === user.id) return {status:403,data:{error:'You cannot approve or reject your own remote-work request.'}};
+    if (user.role === 'team_manager' && request.team !== user.team)
       return {status:403,data:{error:'Managers can approve other employees in their own team only.'}};
     if (request.status !== 'pending') return {status:409,data:{error:'This remote request has already been reviewed.'}};
+    if(action==='approved'&&(request.employee_status!=='active'||request.request_date<request.joining_date||(request.employment_end_date&&request.request_date>request.employment_end_date)))
+      return {status:409,data:{error:'The remote-work date is no longer within the employee’s active employment period.'}};
+    if(action==='approved'){
+      const leaveConflict=await db.prepare(`SELECT id FROM leave_requests WHERE user_id=? AND status IN ('pending','approved')
+        AND start_date<=? AND end_date>=? LIMIT 1`).bind(request.user_id,request.request_date,request.request_date).first();
+      if(leaveConflict)return {status:409,data:{error:'A pending or approved leave request conflicts with this remote-work date.'}};
+      const attendanceConflict=await db.prepare('SELECT id FROM attendance_records WHERE user_id=? AND attendance_date=? LIMIT 1').bind(request.user_id,request.request_date).first();
+      if(attendanceConflict)return {status:409,data:{error:'Attendance is already recorded for this date. Remote work must be approved before clock-in.'}};
+    }
     const updated = await db.prepare('UPDATE remote_requests SET status = ?, approved_by = ?, action_reason = ?, action_timestamp = ? WHERE id = ? AND status = ?')
       .bind(action,user.name,actionReason,Date.now(),id,'pending').run();
     if (updated.meta?.changes === 0) return {status:409,data:{error:'This remote request has already been reviewed.'}};
@@ -1118,189 +1186,328 @@ export async function handleApiRequest(
   }
 
   // -------------------------------------------------------------
-  // LEAVE MANAGEMENT
+  if(urlPath==='/api/overtime'&&normalizedMethod==='GET'){
+    let sql=`SELECT o.*,u.employee_id,u.name AS employee_name,u.team FROM overtime_requests o JOIN users u ON u.id=o.user_id WHERE 1=1`;
+    const params:unknown[]=[];
+    if(user.role==='employee'){sql+=' AND o.user_id=?';params.push(user.id);}
+    else if(user.role==='team_manager'){sql+=' AND (u.team=? OR o.user_id=?)';params.push(user.team,user.id);}
+    sql+=` ORDER BY CASE o.status WHEN 'pending' THEN 0 ELSE 1 END,o.attendance_date DESC LIMIT 500`;
+    const requests=await db.prepare(sql).bind(...params).all<Record<string,unknown>>();
+    return {status:200,data:{requests:requests.results||[]}};
+  }
+  const overtimeReasonMatch=urlPath.match(/^\/api\/overtime\/([^/]+)\/reason$/);
+  if(overtimeReasonMatch&&normalizedMethod==='PUT'){
+    const id=overtimeReasonMatch[1];const reason=String(body.reason||'').trim().slice(0,500);
+    if(reason.length<5)return {status:400,data:{error:'Provide at least 5 characters explaining the overtime.'}};
+    const request=await db.prepare('SELECT user_id,status FROM overtime_requests WHERE id=?').bind(id).first<{user_id:string;status:string}>();
+    if(!request)return {status:404,data:{error:'Overtime request not found.'}};
+    if(request.user_id!==user.id)return {status:403,data:{error:'You can only explain your own overtime request.'}};
+    if(request.status!=='pending')return {status:409,data:{error:'Only pending overtime requests can be updated.'}};
+    const updated=await db.prepare("UPDATE overtime_requests SET reason=?,updated_at=? WHERE id=? AND user_id=? AND status='pending'").bind(reason,Date.now(),id,user.id).run();
+    if(Number(updated.meta?.changes||0)!==1)return {status:409,data:{error:'Overtime request changed. Reload and retry.'}};
+    return {status:200,data:{success:true,message:'Overtime explanation saved.'}};
+  }
+  const overtimeActionMatch=urlPath.match(/^\/api\/overtime\/([^/]+)\/action$/);
+  if(overtimeActionMatch&&normalizedMethod==='PUT'){
+    if(user.role==='employee')return {status:403,data:{error:'Only a manager or HR can review overtime.'}};
+    const id=overtimeActionMatch[1];const action=String(body.status||'');const actionReason=String(body.action_reason||'').trim().slice(0,500);
+    if(!['approved','rejected'].includes(action))return {status:400,data:{error:'Choose approve or reject.'}};
+    if(action==='rejected'&&actionReason.length<5)return {status:400,data:{error:'Provide a reason of at least 5 characters when rejecting overtime.'}};
+    const request=await db.prepare(`SELECT o.*,u.team FROM overtime_requests o JOIN users u ON u.id=o.user_id WHERE o.id=?`).bind(id).first<Record<string,unknown>>();
+    if(!request)return {status:404,data:{error:'Overtime request not found.'}};
+    if(String(request.user_id)===user.id)return {status:403,data:{error:'You cannot approve your own overtime.'}};
+    if(user.role==='team_manager'&&String(request.team)!==user.team)return {status:403,data:{error:'Managers can review overtime for their own team only.'}};
+    if(request.status!=='pending')return {status:409,data:{error:'This overtime request has already been reviewed.'}};
+    const approvedMinutes=action==='approved'?Number(body.approved_minutes??request.requested_minutes):0;
+    if(action==='approved'&&(!Number.isInteger(approvedMinutes)||approvedMinutes<1||approvedMinutes>Number(request.requested_minutes)))return {status:400,data:{error:'Approved overtime must be a whole number between 1 and the requested minutes.'}};
+    const now=Date.now();
+    const updated=await db.prepare(`UPDATE overtime_requests SET status=?,approved_minutes=?,reviewed_by=?,action_reason=?,reviewed_at=?,updated_at=? WHERE id=? AND status='pending'`)
+      .bind(action,approvedMinutes,user.name,actionReason,now,now,id).run();
+    if(Number(updated.meta?.changes||0)!==1)return {status:409,data:{error:'Overtime request changed. Reload and retry.'}};
+    await logAudit(db,user,`OVERTIME_${action.toUpperCase()}`,'overtime',id,{approvedMinutes,actionReason},context.ip);
+    return {status:200,data:{success:true,message:`Overtime ${action}.`}};
+  }
+
+  // LEAVE MANAGEMENT — one working-day policy and auditable balances
   // -------------------------------------------------------------
   if (urlPath === '/api/leaves/categories' && normalizedMethod === 'GET') {
-    const list = await db.prepare('SELECT * FROM leave_categories ORDER BY name').all();
+    const currentYear=Number(getDhakaDateString().slice(0,4));
+    const list = await db.prepare(`SELECT lc.*,
+      COALESCE((SELECT ee.annual_days FROM employee_leave_entitlements ee WHERE ee.user_id=? AND ee.category_id=lc.id AND ee.effective_from_year<=? ORDER BY ee.effective_from_year DESC LIMIT 1),lc.default_days_per_year) AS annual_entitlement_days
+      FROM leave_categories lc ORDER BY lc.name`).bind(user.id,currentYear).all();
     return { status: 200, data: { categories: list.results || [] } };
   }
 
   if (urlPath === '/api/leaves/balances' && normalizedMethod === 'GET') {
-    const targetUserId = query.userId && (user.role === 'super_admin' || user.role === 'hr_admin')
-      ? query.userId
-      : user.id;
+    const targetUserId = query.userId && ['super_admin', 'hr_admin'].includes(user.role) ? query.userId : user.id;
+    const target = await db.prepare('SELECT id,joining_date,team FROM users WHERE id=?').bind(targetUserId)
+      .first<{id:string;joining_date:string;team:string}>();
+    if (!target) return { status: 404, data: { error: 'Employee not found.' } };
+    if (user.role === 'team_manager' && targetUserId !== user.id && target.team !== user.team)
+      return { status: 403, data: { error: 'Leave balances are limited to your own team.' } };
+    if (user.role === 'employee' && targetUserId !== user.id)
+      return { status: 403, data: { error: 'You can only view your own leave balances.' } };
+    const currentYear = Number(getDhakaDateString().slice(0, 4));
+    const year = Number(query.year || currentYear);
+    if (!Number.isInteger(year) || year < 2000 || year > 2100) return { status: 400, data: { error: 'Invalid leave year.' } };
+    if (year >= currentYear) await ensureLeaveBalances(db, targetUserId, year, target.joining_date);
+    const list = await db.prepare(`SELECT lc.id AS category_id,lc.name,lc.color,lc.paid,lc.requires_balance,lc.default_days_per_year,
+      COALESCE(lb.id,'') AS id,COALESCE(lb.year,?) AS year,COALESCE(lb.allocated_days,0) AS allocated_days,
+      COALESCE(lb.used_days,0) AS used_days,COALESCE(lb.pending_days,0) AS pending_days
+      FROM leave_categories lc LEFT JOIN leave_balances lb ON lb.category_id=lc.id AND lb.user_id=? AND lb.year=? ORDER BY lc.name`)
+      .bind(year,targetUserId,year).all();
+    return { status: 200, data: { year, balances: list.results || [] } };
+  }
 
-    const currentYear = new Date().getFullYear();
-    const list = await db
-      .prepare(`
-        SELECT lb.*, lc.name, lc.color, lc.default_days_per_year, lc.paid
-        FROM leave_balances lb
-        JOIN leave_categories lc ON lb.category_id = lc.id
-        WHERE lb.user_id = ? AND lb.year = ?
-      `)
-      .bind(targetUserId, currentYear)
-      .all();
-
-    return { status: 200, data: { balances: list.results || [] } };
+  if (urlPath === '/api/leaves/estimate' && normalizedMethod === 'POST') {
+    const startDate=String(body.start_date||'');const endDate=String(body.end_date||'');
+    const isHalfDay=body.is_half_day===true||Number(body.is_half_day)===1;
+    if(!isValidDateString(startDate)||!isValidDateString(endDate)||endDate<startDate)return {status:400,data:{error:'Enter a valid leave date range.'}};
+    if(startDate<user.joining_date||(user.employment_end_date&&endDate>user.employment_end_date))return {status:400,data:{error:'Leave dates must fall within your employment dates.'}};
+    const timeline=await getEmployeeScheduleTimeline(db,user.id);const schedule=timeline.forDate(startDate);const policy=await getLeavePolicy(db);const holidays=await getHolidaysInRange(db,startDate,endDate);
+    try{
+      const details=calculateLeaveDetails({startDate,endDate,isHalfDay,weeklyHolidays:schedule.weeklyHolidays,weeklyHolidaysForDate:date=>timeline.forDate(date).weeklyHolidays,holidays,
+        excludeWeeklyHolidays:policy.excludeWeeklyHolidays,excludePublicHolidays:policy.excludePublicHolidays});
+      return {status:200,data:{days_count:Object.values(details.breakdown).reduce((sum,n)=>sum+n,0),days_by_year:details.breakdown,
+        chargeable_dates:details.chargeableDates,excluded_dates:details.excludedDates,policy}};
+    }catch(error){return {status:400,data:{error:error instanceof Error?error.message:'Unable to estimate leave.'}};}
   }
 
   if (urlPath === '/api/leaves/requests' && normalizedMethod === 'GET') {
-    let sql = `
-      SELECT lr.*, u.employee_id, u.name as employee_name, u.team, lc.name as category_name, lc.color
-      FROM leave_requests lr
-      JOIN users u ON lr.user_id = u.id
-      JOIN leave_categories lc ON lr.category_id = lc.id
-      WHERE 1=1
-    `;
+    let sql = `SELECT lr.*,u.employee_id,u.name AS employee_name,u.team,lc.name AS category_name,lc.color,lc.paid,lc.requires_balance
+      FROM leave_requests lr JOIN users u ON lr.user_id=u.id JOIN leave_categories lc ON lr.category_id=lc.id WHERE 1=1`;
     const params: unknown[] = [];
-
-    if (user.role === 'employee') {
-      sql += ' AND lr.user_id = ?';
-      params.push(user.id);
-    } else if (user.role === 'team_manager') {
-      sql += ' AND (u.team = ? OR lr.user_id = ?)';
-      params.push(user.team, user.id);
-    }
-
-    sql += ' ORDER BY lr.created_at DESC LIMIT 100';
+    if (user.role === 'employee') { sql += ' AND lr.user_id=?'; params.push(user.id); }
+    else if (user.role === 'team_manager') { sql += ' AND (u.team=? OR lr.user_id=?)'; params.push(user.team,user.id); }
+    if (query.userId && ['super_admin','hr_admin'].includes(user.role)) { sql += ' AND lr.user_id=?'; params.push(query.userId); }
+    if (query.status) { sql += ' AND lr.status=?'; params.push(query.status); }
+    if (query.startDate) { sql += ' AND lr.end_date>=?'; params.push(query.startDate); }
+    if (query.endDate) { sql += ' AND lr.start_date<=?'; params.push(query.endDate); }
+    sql += ' ORDER BY lr.created_at DESC LIMIT 250';
     const list = await db.prepare(sql).bind(...params).all();
-
     return { status: 200, data: { requests: list.results || [] } };
   }
 
   if (urlPath === '/api/leaves/requests' && normalizedMethod === 'POST') {
-    const categoryId = String(body.category_id || '');
-    const startDate = String(body.start_date || '');
-    const endDate = String(body.end_date || '');
-    const isHalfDay = !!body.is_half_day;
+    const categoryId = String(body.category_id || '').trim();
+    const startDate = String(body.start_date || '').trim();
+    const endDate = String(body.end_date || '').trim();
+    const isHalfDay = body.is_half_day === true || Number(body.is_half_day) === 1;
     const halfDayType = isHalfDay ? String(body.half_day_type || 'first_half') : null;
-    const reason = String(body.reason || '');
-
-    if (!categoryId || !startDate || !endDate) {
-      return { status: 400, data: { error: 'Please fill in leave type and date range.' } };
+    const reason = String(body.reason || '').trim().slice(0, 1000);
+    if (!categoryId || !startDate || !endDate || reason.length < 3) return { status: 400, data: { error: 'Choose a leave type and date range, and provide a reason of at least 3 characters.' } };
+    if (isHalfDay && !['first_half','second_half'].includes(String(halfDayType))) return { status: 400, data: { error: 'Choose a valid half-day period.' } };
+    if (!isValidDateString(startDate) || !isValidDateString(endDate) || endDate < startDate) return { status: 400, data: { error: 'Enter a valid date range.' } };
+    const employee = await db.prepare('SELECT status,joining_date,employment_end_date FROM users WHERE id=?').bind(user.id)
+      .first<{status:string;joining_date:string;employment_end_date?:string|null}>();
+    if (!employee || employee.status !== 'active' || startDate < employee.joining_date || (employee.employment_end_date && endDate > employee.employment_end_date))
+      return { status: 400, data: { error: 'Leave dates must fall within your active employment period.' } };
+    const attendanceConflict=await db.prepare('SELECT attendance_date,total_duration_minutes,out_time FROM attendance_records WHERE user_id=? AND attendance_date BETWEEN ? AND ? LIMIT 1')
+      .bind(user.id,startDate,endDate).first<{attendance_date:string;total_duration_minutes:number;out_time?:string|null}>();
+    if(attendanceConflict){
+      if(!isHalfDay||attendanceConflict.attendance_date!==startDate||!attendanceConflict.out_time)
+        return {status:409,data:{error:`Attendance is already recorded on ${attendanceConflict.attendance_date}. Only a completed half-day shift can be paired with half-day leave.`}};
+      const daySchedule=await getEmployeeSchedule(db,user.id,startDate);
+      if(Number(attendanceConflict.total_duration_minutes||0)>daySchedule.halfDayHours*60)
+        return {status:409,data:{error:'The recorded work duration exceeds the configured half-day threshold; this date cannot be submitted as half-day leave.'}};
     }
-
-    if (endDate < startDate) {
-      return { status: 400, data: { error: 'End date cannot precede start date.' } };
+    const remoteConflict=await db.prepare(`SELECT request_date FROM remote_requests WHERE user_id=? AND status IN ('pending','approved') AND request_date BETWEEN ? AND ? LIMIT 1`)
+      .bind(user.id,startDate,endDate).first<{request_date:string}>();
+    if(remoteConflict)return {status:409,data:{error:`A pending or approved remote-work request already exists on ${remoteConflict.request_date}.`}};
+    const category = await db.prepare('SELECT * FROM leave_categories WHERE id=?').bind(categoryId).first<Record<string,unknown>>();
+    if (!category) return { status: 404, data: { error: 'Leave category not found.' } };
+    const scheduleTimeline = await getEmployeeScheduleTimeline(db,user.id);
+    const schedule = scheduleTimeline.forDate(startDate);
+    const policy = await getLeavePolicy(db);
+    const holidays = await getHolidaysInRange(db,startDate,endDate);
+    let daysByYear: DateBreakdown;let calculationSnapshot='';
+    try {
+      const calculation=calculateLeaveDetails({startDate,endDate,isHalfDay,weeklyHolidays:schedule.weeklyHolidays,weeklyHolidaysForDate:date=>scheduleTimeline.forDate(date).weeklyHolidays,holidays,
+        excludeWeeklyHolidays:policy.excludeWeeklyHolidays,excludePublicHolidays:policy.excludePublicHolidays});
+      daysByYear=calculation.breakdown;
+      calculationSnapshot=JSON.stringify({version:1,policy:{excludeWeeklyHolidays:policy.excludeWeeklyHolidays,excludePublicHolidays:policy.excludePublicHolidays},
+        chargeableDates:calculation.chargeableDates,excludedDates:calculation.excludedDates});
+    } catch (error) {
+      return { status: 400, data: { error: error instanceof Error ? error.message : 'Unable to calculate leave days.' } };
     }
-
-    // Calculate days count
-    let daysCount = 1.0;
-    if (isHalfDay) {
-      daysCount = 0.5;
-    } else {
-      const d1 = new Date(startDate);
-      const d2 = new Date(endDate);
-      const diffTime = Math.abs(d2.getTime() - d1.getTime());
-      daysCount = Math.ceil(diffTime / (1000 * 60 * 60 * 24)) + 1;
-    }
-
-    // Check balance
-    const currentYear = new Date().getFullYear();
-    const balance = await db
-      .prepare('SELECT * FROM leave_balances WHERE user_id = ? AND category_id = ? AND year = ?')
-      .bind(user.id, categoryId, currentYear)
-      .first<Record<string, unknown>>();
-
-    if (balance) {
-      const remaining = Number(balance.allocated_days) - Number(balance.used_days) - Number(balance.pending_days);
-      if (daysCount > remaining) {
-        return {
-          status: 400,
-          data: { error: `Insufficient leave balance. You have ${remaining} days available, but requested ${daysCount} days.` },
-        };
+    const daysCount = Object.values(daysByYear).reduce((sum,days)=>sum+days,0);
+    if(daysCount<=0)return {status:400,data:{error:'The selected dates contain no chargeable working days under the current holiday and weekly-off policy.'}};
+    const overlap = await db.prepare(`SELECT id FROM leave_requests WHERE user_id=? AND status IN ('pending','approved')
+      AND start_date<=? AND end_date>=? LIMIT 1`).bind(user.id,endDate,startDate).first();
+    if (overlap) return { status: 409, data: { error: 'You already have a pending or approved leave request overlapping these dates.' } };
+    for (const [yearText,days] of Object.entries(daysByYear)) {
+      const year = Number(yearText);
+      await ensureLeaveBalances(db,user.id,year,employee.joining_date);
+      if (Number(category.requires_balance ?? 1) === 1) {
+        const balance = await db.prepare('SELECT allocated_days,used_days,pending_days FROM leave_balances WHERE user_id=? AND category_id=? AND year=?')
+          .bind(user.id,categoryId,year).first<{allocated_days:number;used_days:number;pending_days:number}>();
+        const remaining = Number(balance?.allocated_days||0)-Number(balance?.used_days||0)-Number(balance?.pending_days||0);
+        if (!balance || days > remaining + 0.0001)
+          return { status: 400, data: { error: `Insufficient ${String(category.name)} balance for ${year}. Available: ${Math.max(0,remaining)} days; requested: ${days} days.` } };
       }
     }
 
-    const reqId = 'lvr_' + Math.random().toString(36).substring(2, 11);
-
-    await db
-      .prepare(
-        `INSERT INTO leave_requests (
-          id, user_id, category_id, start_date, end_date,
-          is_half_day, half_day_type, days_count, reason, status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
-      )
-      .bind(
-        reqId,
-        user.id,
-        categoryId,
-        startDate,
-        endDate,
-        isHalfDay ? 1 : 0,
-        halfDayType,
-        daysCount,
-        reason,
-        Date.now()
-      )
-      .run();
-
-    // Increment pending days
-    if (balance) {
-      await db
-        .prepare('UPDATE leave_balances SET pending_days = pending_days + ? WHERE id = ?')
-        .bind(daysCount, balance.id)
-        .run();
+    const reqId = 'lvr_' + crypto.randomUUID();
+    const statements = [db.prepare(`INSERT INTO leave_requests
+      (id,user_id,category_id,start_date,end_date,is_half_day,half_day_type,days_count,days_by_year,reason,status,source,created_by,created_at,calculation_snapshot)
+      VALUES(?,?,?,?,?,?,?,?,?,?,'pending','employee_request',?,?,?)`)
+      .bind(reqId,user.id,categoryId,startDate,endDate,isHalfDay?1:0,halfDayType,daysCount,JSON.stringify(daysByYear),reason,user.id,Date.now(),calculationSnapshot)];
+    for (const [yearText,days] of Object.entries(daysByYear)) {
+      const year=Number(yearText);
+      statements.push(db.prepare('UPDATE leave_balances SET pending_days=pending_days+? WHERE user_id=? AND category_id=? AND year=?')
+        .bind(days,user.id,categoryId,year));
+      statements.push(db.prepare(`INSERT INTO leave_transactions
+        (id,user_id,category_id,year,transaction_type,days_delta,reference_id,reason,created_by,created_at)
+        VALUES(?,?,?,?, 'pending', ?, ?, ?, ?, ?)`)
+        .bind('ltx_'+crypto.randomUUID(),user.id,categoryId,year,-days,reqId,`Pending leave request ${startDate} to ${endDate}`,user.id,Date.now()));
     }
+    try { await db.batch(statements); }
+    catch (error) { return { status: 409, data: { error: error instanceof Error ? error.message : 'Leave request conflicts with another active request or balance.' } }; }
+    await logAudit(db,user,'APPLY_LEAVE','leave',reqId,{categoryId,startDate,endDate,daysCount,daysByYear},context.ip);
+    return { status: 201, data: { success:true,message:'Leave application submitted successfully.',days_count:daysCount,days_by_year:daysByYear } };
+  }
 
-    await logAudit(db, user, 'APPLY_LEAVE', 'leave', reqId, { categoryId, startDate, endDate, daysCount }, context.ip);
-
-    return { status: 200, data: { success: true, message: 'Leave application submitted successfully.' } };
+  if (urlPath.startsWith('/api/leaves/requests/') && urlPath.endsWith('/cancel') && normalizedMethod === 'PUT') {
+    const id=urlPath.slice('/api/leaves/requests/'.length,-'/cancel'.length);
+    const req=await db.prepare('SELECT * FROM leave_requests WHERE id=?').bind(id).first<Record<string,unknown>>();
+    if (!req) return {status:404,data:{error:'Leave request not found.'}};
+    const isAdmin=['super_admin','hr_admin'].includes(user.role);
+    if (req.user_id!==user.id && !isAdmin) return {status:403,data:{error:'You cannot cancel this request.'}};
+    if (!['pending','approved'].includes(String(req.status))) return {status:409,data:{error:'Only pending or approved leave can be cancelled.'}};
+    if(req.status==='approved'&&!isAdmin)return {status:403,data:{error:'Only HR Admin or Super Admin can cancel approved leave. Ask HR to review a cancellation request.'}};
+    if(req.status==='approved'&&req.user_id===user.id)return {status:403,data:{error:'You cannot cancel your own approved leave. Another HR Admin or Super Admin must review it.'}};
+    if(req.status==='approved'){
+      const attendance=await db.prepare('SELECT attendance_date FROM attendance_records WHERE user_id=? AND attendance_date BETWEEN ? AND ? LIMIT 1')
+        .bind(req.user_id,req.start_date,req.end_date).first<{attendance_date:string}>();
+      if(attendance)return {status:409,data:{error:`Attendance is recorded on ${attendance.attendance_date}. This approved leave cannot be cancelled automatically; use a documented HR balance/attendance adjustment.`}};
+    }
+    const reason=String(body.reason||'').trim().slice(0,1000);
+    if(req.status==='approved'&&reason.length<5)return {status:400,data:{error:'Provide a reason of at least 5 characters when cancelling approved leave.'}};
+    const token=crypto.randomUUID(); const now=Date.now();
+    const breakdown=parseDaysByYear(req.days_by_year,Number(String(req.start_date).slice(0,4)),Number(req.days_count)||1);
+    const wasApproved=req.status==='approved';
+    const cancellationReason=reason||'Cancelled by requester';
+    const statements=[db.prepare(`UPDATE leave_requests SET status='cancelled',action_token=?,approved_by=?,action_reason=?,action_timestamp=? WHERE id=? AND status=?`)
+      .bind(token,user.name,cancellationReason,now,id,req.status)];
+    for(const [yearText,days] of Object.entries(breakdown)){
+      if(wasApproved){
+        statements.push(db.prepare(`UPDATE leave_balances SET used_days=MAX(0,used_days-?) WHERE user_id=? AND category_id=? AND year=?
+          AND EXISTS(SELECT 1 FROM leave_requests WHERE id=? AND status='cancelled' AND action_token=?)`)
+          .bind(days,req.user_id,req.category_id,Number(yearText),id,token));
+      }else{
+        statements.push(db.prepare(`UPDATE leave_balances SET pending_days=MAX(0,pending_days-?) WHERE user_id=? AND category_id=? AND year=?
+          AND EXISTS(SELECT 1 FROM leave_requests WHERE id=? AND status='cancelled' AND action_token=?)`)
+          .bind(days,req.user_id,req.category_id,Number(yearText),id,token));
+      }
+      statements.push(db.prepare(`INSERT INTO leave_transactions(id,user_id,category_id,year,transaction_type,days_delta,reference_id,reason,created_by,created_at)
+        SELECT ?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM leave_requests WHERE id=? AND status='cancelled' AND action_token=?)`)
+        .bind('ltx_'+crypto.randomUUID(),req.user_id,req.category_id,Number(yearText),'reversal',days,token,wasApproved?'Approved leave cancelled — usage restored':'Pending leave cancelled — reservation released',user.id,now,id,token));
+    }
+    const results=await db.batch(statements);
+    if(Number(results[0]?.meta?.changes||0)!==1)return {status:409,data:{error:'Leave request was already processed.'}};
+    await logAudit(db,user,wasApproved?'CANCEL_APPROVED_LEAVE':'CANCEL_LEAVE','leave',id,{reason:cancellationReason,restoredDays:breakdown},context.ip);
+    return {status:200,data:{success:true,message:wasApproved?'Approved leave cancelled and balance restored.':'Pending leave request cancelled.'}};
   }
 
   if (urlPath.startsWith('/api/leaves/requests/') && urlPath.endsWith('/action') && normalizedMethod === 'PUT') {
-    if (user.role === 'employee') {
-      return { status: 403, data: { error: 'Not authorized to approve leave applications.' } };
+    if (!['super_admin','hr_admin','team_manager'].includes(user.role)) return {status:403,data:{error:'Not authorized to review leave applications.'}};
+    const id=urlPath.slice('/api/leaves/requests/'.length,-'/action'.length);
+    const action=String(body.status||''); const actionReason=String(body.action_reason||'').trim().slice(0,1000);
+    if(!['approved','rejected'].includes(action))return {status:400,data:{error:'Invalid leave decision.'}};
+    if(action==='rejected'&&!actionReason)return {status:400,data:{error:'Provide a reason when rejecting a leave request.'}};
+    const req=await db.prepare('SELECT * FROM leave_requests WHERE id=?').bind(id).first<Record<string,unknown>>();
+    if(!req)return {status:404,data:{error:'Leave request not found.'}};
+    if(String(req.user_id)===user.id)return {status:403,data:{error:'You cannot approve or reject your own leave request. Another authorized administrator must review it.'}};
+    if(user.role==='team_manager'){
+      const requester=await db.prepare('SELECT team FROM users WHERE id=?').bind(req.user_id).first<{team:string}>();
+      if(!requester||requester.team!==user.team)return {status:403,data:{error:'Managers can review other employees in their own team only.'}};
     }
-
-    const id = urlPath.replace('/api/leaves/requests/', '').replace('/action', '');
-    const action = String(body.status); // 'approved' | 'rejected'
-    const actionReason = String(body.action_reason || '');
-
-    if (action !== 'approved' && action !== 'rejected') return {status:400,data:{error:'Invalid leave decision.'}};
-    const req = await db.prepare('SELECT * FROM leave_requests WHERE id = ?').bind(id).first<Record<string, unknown>>();
-    if (!req) return { status: 404, data: { error: 'Leave request not found.' } };
-    if (user.role === 'team_manager') {
-      const requester = await db.prepare('SELECT team FROM users WHERE id=?').bind(req.user_id).first<{team:string}>();
-      if (!requester || requester.team !== user.team || req.user_id === user.id)
-        return {status:403,data:{error:'Managers can review other members of their own team only.'}};
+    if(req.status!=='pending')return {status:409,data:{error:`Request is already ${String(req.status)}.`}};
+    const requester=await db.prepare('SELECT joining_date,employment_end_date,status FROM users WHERE id=?').bind(req.user_id).first<{joining_date:string;employment_end_date?:string|null;status:string}>();
+    if(action==='approved'&&(!requester||requester.status!=='active'||String(req.start_date)<requester.joining_date||(requester.employment_end_date&&String(req.end_date)>requester.employment_end_date)))
+      return {status:409,data:{error:'The leave dates are no longer within the employee’s active employment period.'}};
+    if(action==='approved'){
+      const attendanceConflict=await db.prepare('SELECT attendance_date,total_duration_minutes,out_time FROM attendance_records WHERE user_id=? AND attendance_date BETWEEN ? AND ? LIMIT 1')
+        .bind(req.user_id,req.start_date,req.end_date).first<{attendance_date:string;total_duration_minutes:number;out_time?:string|null}>();
+      if(attendanceConflict){
+        if(Number(req.is_half_day)!==1||attendanceConflict.attendance_date!==String(req.start_date)||!attendanceConflict.out_time)
+          return {status:409,data:{error:`Attendance is already recorded on ${attendanceConflict.attendance_date}. Only a completed half-day shift can be paired with half-day leave.`}};
+        const daySchedule=await getEmployeeSchedule(db,String(req.user_id),String(req.start_date));
+        if(Number(attendanceConflict.total_duration_minutes||0)>daySchedule.halfDayHours*60)
+          return {status:409,data:{error:'The recorded work duration exceeds the configured half-day threshold; this request cannot be approved as half-day leave.'}};
+      }
+      const remoteConflict=await db.prepare(`SELECT request_date FROM remote_requests WHERE user_id=? AND status IN ('pending','approved') AND request_date BETWEEN ? AND ? LIMIT 1`)
+        .bind(req.user_id,req.start_date,req.end_date).first<{request_date:string}>();
+      if(remoteConflict)return {status:409,data:{error:`A pending or approved remote-work request conflicts with ${remoteConflict.request_date}.`}};
     }
-    if (req.status !== 'pending') {
-      return { status: 400, data: { error: `Request is already ${req.status}.` } };
+    const category=await db.prepare('SELECT requires_balance FROM leave_categories WHERE id=?').bind(req.category_id).first<{requires_balance:number}>();
+    if(!category)return {status:404,data:{error:'Leave category no longer exists.'}};
+    const legacyReservationYear=req.created_at?Number(getDhakaDateString(new Date(Number(req.created_at))).slice(0,4)):Number(String(req.start_date).slice(0,4));
+    let breakdown=parseDaysByYear(req.days_by_year,legacyReservationYear,Number(req.days_count)||1);
+    let calculationSnapshot=String(req.calculation_snapshot||'');
+    let daysCount=Number(req.days_count)||Object.values(breakdown).reduce((sum,n)=>sum+n,0);
+    const token=crypto.randomUUID();const now=Date.now();
+    const reconciliationStatements:ReturnType<typeof db.prepare>[]=[];
+    if(action==='approved'&&!calculationSnapshot){
+      try{
+        const timeline=await getEmployeeScheduleTimeline(db,String(req.user_id));
+        const schedule=timeline.forDate(String(req.start_date));
+        const policy=await getLeavePolicy(db);
+        const holidays=await getHolidaysInRange(db,String(req.start_date),String(req.end_date));
+        const calculation=calculateLeaveDetails({startDate:String(req.start_date),endDate:String(req.end_date),isHalfDay:Number(req.is_half_day)===1,
+          weeklyHolidays:schedule.weeklyHolidays,weeklyHolidaysForDate:date=>timeline.forDate(date).weeklyHolidays,holidays,
+          excludeWeeklyHolidays:policy.excludeWeeklyHolidays,excludePublicHolidays:policy.excludePublicHolidays});
+        const newBreakdown=calculation.breakdown;
+        const newDaysCount=Object.values(newBreakdown).reduce((sum,n)=>sum+n,0);
+        if(newDaysCount<=0)return {status:409,data:{error:'This legacy request has no chargeable working days under the current policy. Reject or cancel it and submit a corrected request if needed.'}};
+        const oldBreakdown=breakdown;
+        const years=[...new Set([...Object.keys(oldBreakdown),...Object.keys(newBreakdown)])].sort();
+        for(const yearText of years){
+          const year=Number(yearText),oldDays=Number(oldBreakdown[yearText]||0),newDays=Number(newBreakdown[yearText]||0);
+          await ensureLeaveBalances(db,String(req.user_id),year,requester?.joining_date);
+          if(Math.abs(oldDays-newDays)>0.0001){
+            reconciliationStatements.push(db.prepare(`UPDATE leave_balances SET pending_days=MAX(0,pending_days-?)+? WHERE user_id=? AND category_id=? AND year=?
+              AND EXISTS(SELECT 1 FROM leave_requests WHERE id=? AND status='approved' AND action_token=?)`)
+              .bind(oldDays,newDays,req.user_id,req.category_id,year,id,token));
+            if(oldDays>0)reconciliationStatements.push(db.prepare(`INSERT INTO leave_transactions(id,user_id,category_id,year,transaction_type,days_delta,reference_id,reason,created_by,created_at)
+              SELECT ?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM leave_requests WHERE id=? AND status='approved' AND action_token=?)`)
+              .bind('ltx_'+crypto.randomUUID(),req.user_id,req.category_id,year,'reversal',oldDays,`legacy-reconcile-release:${id}:${year}`,'Release old calendar-day reservation during working-day reconciliation',user.id,Date.now(),id,token));
+            if(newDays>0)reconciliationStatements.push(db.prepare(`INSERT INTO leave_transactions(id,user_id,category_id,year,transaction_type,days_delta,reference_id,reason,created_by,created_at)
+              SELECT ?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM leave_requests WHERE id=? AND status='approved' AND action_token=?)`)
+              .bind('ltx_'+crypto.randomUUID(),req.user_id,req.category_id,year,'pending',-newDays,`legacy-reconcile-reserve:${id}:${year}`,'Reserve recalculated working-day leave',user.id,Date.now(),id,token));
+          }
+        }
+        breakdown=newBreakdown;daysCount=newDaysCount;
+        calculationSnapshot=JSON.stringify({version:1,policy:{excludeWeeklyHolidays:policy.excludeWeeklyHolidays,excludePublicHolidays:policy.excludePublicHolidays},
+          chargeableDates:calculation.chargeableDates,excludedDates:calculation.excludedDates,legacyReconciledAt:Date.now()});
+      }catch(error){return {status:409,data:{error:error instanceof Error?error.message:'Unable to recalculate this legacy leave request.'}};}
     }
-
-    const daysCount = Number(req.days_count) || 1;
-    const currentYear = Number(String(req.start_date).slice(0,4)) || new Date().getFullYear();
-
-    if (action === 'approved') {
-      const decisionResult = await db
-        .prepare(`UPDATE leave_requests SET status = 'approved', approved_by = ?, action_reason = ?, action_timestamp = ? WHERE id = ? AND status = 'pending'`)
-        .bind(user.name, actionReason, Date.now(), id)
-        .run();
-      if (decisionResult.meta?.changes === 0) return {status:409,data:{error:'Leave was reviewed by another manager. Reload.'}};
-
-      // Deduct from pending, add to used
-      await db
-        .prepare('UPDATE leave_balances SET pending_days = MAX(0, pending_days - ?), used_days = used_days + ? WHERE user_id = ? AND category_id = ? AND year = ?')
-        .bind(daysCount, daysCount, req.user_id, req.category_id, currentYear)
-        .run();
-    } else {
-      const decisionResult = await db
-        .prepare(`UPDATE leave_requests SET status = 'rejected', approved_by = ?, action_reason = ?, action_timestamp = ? WHERE id = ? AND status = 'pending'`)
-        .bind(user.name, actionReason, Date.now(), id)
-        .run();
-      if (decisionResult.meta?.changes === 0) return {status:409,data:{error:'Leave was reviewed by another manager. Reload.'}};
-
-      // Release pending days
-      await db
-        .prepare('UPDATE leave_balances SET pending_days = MAX(0, pending_days - ?) WHERE user_id = ? AND category_id = ? AND year = ?')
-        .bind(daysCount, req.user_id, req.category_id, currentYear)
-        .run();
+    for(const yearText of Object.keys(breakdown))await ensureLeaveBalances(db,String(req.user_id),Number(yearText),requester?.joining_date);
+    const statements=[db.prepare(`UPDATE leave_requests SET status=?,days_count=?,days_by_year=?,calculation_snapshot=?,approved_by=?,action_reason=?,action_timestamp=?,action_token=? WHERE id=? AND status='pending'`)
+      .bind(action,daysCount,JSON.stringify(breakdown),calculationSnapshot||null,user.name,actionReason,now,token,id),...reconciliationStatements];
+    for(const [yearText,days] of Object.entries(breakdown)){
+      const year=Number(yearText);
+      statements.push(db.prepare(`UPDATE leave_balances SET pending_days=MAX(0,pending_days-?),used_days=used_days+? WHERE user_id=? AND category_id=? AND year=?
+        AND EXISTS(SELECT 1 FROM leave_requests WHERE id=? AND status=? AND action_token=?)`)
+        .bind(days,action==='approved'?days:0,req.user_id,req.category_id,year,id,action,token));
+      if(action==='approved'){
+        statements.push(db.prepare(`INSERT INTO leave_transactions(id,user_id,category_id,year,transaction_type,days_delta,reference_id,reason,created_by,created_at)
+          SELECT ?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM leave_requests WHERE id=? AND status='approved' AND action_token=?)`)
+          .bind('ltx_'+crypto.randomUUID(),req.user_id,req.category_id,year,'reversal',days,token,'Release pending leave reservation',user.id,now,id,token));
+        statements.push(db.prepare(`INSERT INTO leave_transactions(id,user_id,category_id,year,transaction_type,days_delta,reference_id,reason,created_by,created_at)
+          SELECT ?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM leave_requests WHERE id=? AND status='approved' AND action_token=?)`)
+          .bind('ltx_'+crypto.randomUUID(),req.user_id,req.category_id,year,'leave_taken',-days,token,actionReason||'Approved leave',user.id,now,id,token));
+      } else {
+        statements.push(db.prepare(`INSERT INTO leave_transactions(id,user_id,category_id,year,transaction_type,days_delta,reference_id,reason,created_by,created_at)
+          SELECT ?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM leave_requests WHERE id=? AND status='rejected' AND action_token=?)`)
+          .bind('ltx_'+crypto.randomUUID(),req.user_id,req.category_id,year,'reversal',days,token,actionReason,user.id,now,id,token));
+      }
     }
-
-    await logAudit(db, user, `LEAVE_${action.toUpperCase()}`, 'leave', id, { actionReason, daysCount }, context.ip);
-
-    return { status: 200, data: { success: true, message: `Leave request has been ${action}.` } };
+    let results;
+    try{results=await db.batch(statements);}catch(error){return {status:409,data:{error:error instanceof Error?error.message:'Leave balance changed or the request conflicts with attendance. Refresh and retry.'}};}
+    if(Number(results[0]?.meta?.changes||0)!==1)return {status:409,data:{error:'Leave request was reviewed by another administrator. Refresh and retry.'}};
+    await logAudit(db,user,`LEAVE_${action.toUpperCase()}`,'leave',id,{actionReason,daysByYear:breakdown,requiresBalance:Number(category?.requires_balance??1)===1},context.ip);
+    return {status:200,data:{success:true,message:`Leave request has been ${action}.`}};
   }
 
   // -------------------------------------------------------------
@@ -1310,9 +1517,9 @@ export async function handleApiRequest(
     if (user.role !== 'super_admin') return {status:403,data:{error:'Super Admin only.'}};
     const employeeId = String(query.employee_id || '').trim().toUpperCase();
     const date = String(query.date || '');
-    if (!/^[A-Z0-9_-]{1,60}$/.test(employeeId) || !/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(date)))
+    if (!/^[A-Z0-9_-]{1,60}$/.test(employeeId) || !isValidDateString(date))
       return {status:400,data:{error:'Valid employee ID and attendance date are required.'}};
-    const target = await db.prepare(`SELECT id,employee_id,name,role,joining_date FROM users WHERE UPPER(employee_id)=?`)
+    const target = await db.prepare(`SELECT id,employee_id,name,role,joining_date,employment_end_date FROM users WHERE UPPER(employee_id)=?`)
       .bind(employeeId).first<Record<string,unknown>>();
     if (!target || target.role === 'super_admin') return {status:404,data:{error:'Employee not found.'}};
     const record = await db.prepare('SELECT * FROM attendance_records WHERE user_id=? AND attendance_date=?')
@@ -1332,19 +1539,26 @@ export async function handleApiRequest(
     const validationError = validateAttendanceAdjustment(date,todayDateStr,input);
     if (!/^[A-Z0-9_-]{1,60}$/.test(employeeId) || validationError)
       return {status:400,data:{error:validationError || 'Invalid Employee ID.'}};
-    const target = await db.prepare(`SELECT id,employee_id,name,role,joining_date FROM users WHERE UPPER(employee_id)=?`)
+    const target = await db.prepare(`SELECT id,employee_id,name,role,joining_date,employment_end_date FROM users WHERE UPPER(employee_id)=?`)
       .bind(employeeId).first<Record<string,unknown>>();
     if (!target || target.role === 'super_admin') return {status:404,data:{error:'Employee not found or ineligible.'}};
-    if (date < String(target.joining_date)) return {status:400,data:{error:'Attendance cannot predate employment.'}};
-    const settings = await db.prepare("SELECT work_start_time,work_end_time,grace_period_minutes,scheduled_duration_minutes FROM office_settings WHERE id='default'")
-      .first<Record<string,unknown>>();
+    if(String(target.id)===user.id)return {status:403,data:{error:'You cannot manually adjust your own attendance. Another Super Admin must review it.'}};
+    if (date < String(target.joining_date) || (target.employment_end_date && date > String(target.employment_end_date))) return {status:400,data:{error:'Attendance date must fall within employment.'}};
+    const approvedLeave=await db.prepare(`SELECT id,is_half_day FROM leave_requests WHERE user_id=? AND status='approved' AND start_date<=? AND end_date>=? LIMIT 1`)
+      .bind(String(target.id),date,date).first<{id:string;is_half_day:number}>();
+    if(approvedLeave&&Number(approvedLeave.is_half_day)!==1)return {status:409,data:{error:'Attendance cannot be adjusted on a full-day approved leave date. Correct the leave record first.'}};
+    const approvedRemote=await db.prepare(`SELECT id FROM remote_requests WHERE user_id=? AND request_date=? AND status='approved' LIMIT 1`).bind(String(target.id),date).first();
+    const schedule = await getEmployeeSchedule(db,String(target.id),date);
     try {
       const outcome = await applyManualAttendanceUpdate(db,{
         targetUserId:String(target.id),date,input,actor:user,ip:context.ip || '127.0.0.1',
-        scheduledStart:String(settings?.work_start_time || '11:00'),
-        scheduledEnd:String(settings?.work_end_time || '19:00'),
-        graceMinutes:Number(settings?.grace_period_minutes ?? 15),
-        scheduledMinutes:Number(settings?.scheduled_duration_minutes ?? 480),
+        scheduledStart:schedule.workStartTime,
+        scheduledEnd:schedule.workEndTime,
+        graceMinutes:schedule.gracePeriodMinutes,
+        scheduledMinutes:schedule.scheduledDurationMinutes,
+        halfDayHours:schedule.halfDayHours,
+        weeklyHolidays:schedule.weeklyHolidays,
+        workMode:approvedRemote?'remote':'office',
       });
       return {status:200,data:{success:true,message:'Attendance adjusted and logged for audit.',recordId:outcome}};
     } catch (error) {
@@ -1385,11 +1599,14 @@ export async function handleApiRequest(
     const requestedOutTime = body.requested_out_time ? String(body.requested_out_time) : null;
     const explanation = String(body.explanation || '').trim();
 
-    if (!attendanceDate || !explanation) {
-      return { status: 400, data: { error: 'Please specify the date and explanation for the correction.' } };
+    if (!isValidDateString(attendanceDate) || explanation.length < 3) {
+      return { status: 400, data: { error: 'Please specify a valid date and an explanation of at least 3 characters.' } };
     }
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(attendanceDate) || Number.isNaN(Date.parse(attendanceDate)) || attendanceDate > todayDateStr || attendanceDate < user.joining_date)
-      return {status:400,data:{error:'Correction date must be a real, non-future date during employment.'}};
+    if (attendanceDate > todayDateStr || attendanceDate < user.joining_date || (user.employment_end_date && attendanceDate > user.employment_end_date))
+      return {status:400,data:{error:'Correction date must be a past or current date during employment.'}};
+    const approvedLeave=await db.prepare(`SELECT id,is_half_day FROM leave_requests WHERE user_id=? AND status='approved' AND start_date<=? AND end_date>=? LIMIT 1`)
+      .bind(user.id,attendanceDate,attendanceDate).first<{id:string;is_half_day:number}>();
+    if(approvedLeave&&Number(approvedLeave.is_half_day)!==1)return {status:409,data:{error:'An attendance correction cannot be requested for a full-day approved leave date.'}};
     if (!['in_time','out_time','both'].includes(correctionType))
       return {status:400,data:{error:'Invalid correction type.'}};
     // Never substitute a default time for a one-sided request.
@@ -1403,6 +1620,10 @@ export async function handleApiRequest(
       return {status:400,data:{error:'Invalid requested IN time.'}};
     if (requestedOutTime && !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(requestedOutTime))
       return {status:400,data:{error:'Invalid requested OUT time.'}};
+
+    const duplicateCorrection=await db.prepare(`SELECT id FROM attendance_corrections WHERE user_id=? AND attendance_date=? AND status='pending' LIMIT 1`)
+      .bind(user.id,attendanceDate).first();
+    if(duplicateCorrection)return {status:409,data:{error:'A pending attendance correction already exists for this date.'}};
 
     // Fetch existing attendance record if any
     const existing = await db
@@ -1440,93 +1661,94 @@ export async function handleApiRequest(
   }
 
   if (urlPath.startsWith('/api/corrections/') && urlPath.endsWith('/action') && normalizedMethod === 'PUT') {
-    if (user.role !== 'super_admin' && user.role !== 'hr_admin') {
-      return { status: 403, data: { error: 'Only Administrators can approve attendance corrections.' } };
-    }
-
-    const id = urlPath.replace('/api/corrections/', '').replace('/action', '');
-    const action = String(body.status); // 'approved' | 'rejected'
-
-    const corr = await db.prepare('SELECT * FROM attendance_corrections WHERE id = ?').bind(id).first<Record<string, unknown>>();
-    if (!corr) return { status: 404, data: { error: 'Correction request not found.' } };
-    if (corr.status !== 'pending') return { status: 400, data: { error: 'Request is already processed.' } };
-
-    if (action === 'approved') {
-      // Only the requested side can be modified. Read live attendance rather than
-      // trusting the time snapshot from when the employee submitted the request.
-      const attDate = String(corr.attendance_date);
-      const targetUserId = String(corr.user_id);
-      const existing = await db.prepare('SELECT * FROM attendance_records WHERE user_id=? AND attendance_date=?')
-        .bind(targetUserId,attDate).first<Record<string,unknown>>();
-      const kind=String(corr.correction_type);
-      const changeIn=kind==='in_time'||kind==='both';
-      const changeOut=kind==='out_time'||kind==='both';
+    if (user.role !== 'super_admin' && user.role !== 'hr_admin') return { status: 403, data: { error: 'Only administrators can approve attendance corrections.' } };
+    const id=urlPath.replace('/api/corrections/','').replace('/action','');
+    const action=String(body.status||'');const actionReason=String(body.action_reason||'').trim().slice(0,1000);
+    if(!['approved','rejected'].includes(action))return {status:400,data:{error:'Invalid correction decision.'}};
+    if(action==='rejected'&&!actionReason)return {status:400,data:{error:'Provide a reason when rejecting a correction.'}};
+    const corr=await db.prepare('SELECT * FROM attendance_corrections WHERE id=?').bind(id).first<Record<string,unknown>>();
+    if(!corr)return {status:404,data:{error:'Correction request not found.'}};
+    if(String(corr.user_id)===user.id)return {status:403,data:{error:'You cannot approve or reject your own attendance correction.'}};
+    if(corr.status!=='pending')return {status:409,data:{error:'This correction request has already been processed.'}};
+    const token=crypto.randomUUID();const now=Date.now();
+    const statements=[db.prepare(`UPDATE attendance_corrections SET status=?,approved_by=?,action_reason=?,action_timestamp=?,action_token=? WHERE id=? AND status='pending'`)
+      .bind(action,user.name,actionReason,now,token,id)];
+    if(action==='approved'){
+      const attDate=String(corr.attendance_date);const targetUserId=String(corr.user_id);
+      const existing=await db.prepare('SELECT * FROM attendance_records WHERE user_id=? AND attendance_date=?').bind(targetUserId,attDate).first<Record<string,unknown>>();
+      const kind=String(corr.correction_type);const changeIn=kind==='in_time'||kind==='both';const changeOut=kind==='out_time'||kind==='both';
       const newIn=changeIn?String(corr.requested_in_time||''):String(existing?.in_time||'');
       const newOut=changeOut?String(corr.requested_out_time||''):String(existing?.out_time||'');
       if((changeIn&&!newIn)||(changeOut&&!newOut))return {status:400,data:{error:'The requested punch time is missing.'}};
-      // An OUT-only request cannot create a completed record without a verified IN.
-      // Likewise, no automatic 19:00 OUT is invented for an IN-only request.
-      if(changeOut&&!newIn)return {status:409,data:{error:'No clock IN exists for this date. Record IN first or request a Super Admin adjustment; OUT is not assumed.'}};
-      const validationError = validateAttendanceAdjustment(attDate,todayDateStr,
-        {inTime:newIn,outTime:newOut||null,reason:String(corr.explanation||'')},false);
+      if(changeOut&&!newIn)return {status:409,data:{error:'No clock IN exists for this date. Record IN first or request a Super Admin adjustment.'}};
+      const validationError=validateAttendanceAdjustment(attDate,todayDateStr,{inTime:newIn,outTime:newOut||null,reason:String(corr.explanation||'')},false);
       if(validationError)return {status:400,data:{error:validationError}};
+      const employee=await db.prepare('SELECT joining_date,employment_end_date FROM users WHERE id=?').bind(targetUserId).first<{joining_date:string;employment_end_date?:string|null}>();
+      if(!employee||attDate<employee.joining_date||(employee.employment_end_date&&attDate>employee.employment_end_date))return {status:400,data:{error:'Correction date is outside the employee’s employment period.'}};
+      const approvedLeave=await db.prepare(`SELECT id,is_half_day,half_day_type FROM leave_requests WHERE user_id=? AND status='approved' AND start_date<=? AND end_date>=? LIMIT 1`)
+        .bind(targetUserId,attDate,attDate).first<{id:string;is_half_day:number;half_day_type?:'first_half'|'second_half'|null}>();
+      if(approvedLeave&&Number(approvedLeave.is_half_day)!==1)return {status:409,data:{error:'This date has full-day approved leave and cannot receive an attendance correction.'}};
+      const approvedRemote=await db.prepare(`SELECT id FROM remote_requests WHERE user_id=? AND request_date=? AND status='approved' LIMIT 1`).bind(targetUserId,attDate).first();
+      const correctionWorkMode=String(existing?.work_mode||(approvedRemote?'remote':'office'));
+      const schedule=await getEmployeeSchedule(db,targetUserId,attDate);let saved:Record<string,unknown>={};
+      try{saved=JSON.parse(String(existing?.schedule_snapshot||'{}'));}catch{saved={};}
+      const leaveWindow=approvedLeave?getHalfDaySchedule(schedule,approvedLeave.half_day_type==='second_half'?'second_half':'first_half'):null;
+      const workStart=String(saved.attendance_start_time||leaveWindow?.startTime||saved.work_start_time||schedule.workStartTime);
+      const workEnd=String(saved.attendance_end_time||leaveWindow?.endTime||saved.work_end_time||schedule.workEndTime);
+      const grace=Number(saved.grace_period_minutes??schedule.gracePeriodMinutes);
+      const scheduled=Number(saved.attendance_scheduled_duration_minutes??leaveWindow?.scheduledMinutes??saved.scheduled_duration_minutes??schedule.scheduledDurationMinutes);
+      const halfThreshold=Number(saved.half_day_hours??schedule.halfDayHours)*60;
       const inTs=newIn?Date.parse(`${attDate}T${newIn}:00+06:00`):null;
       const outTs=newOut?Date.parse(`${attDate}T${newOut}:00+06:00`)+(newIn&&newOut<newIn?86400000:0):null;
-      const totalMins=(inTs!==null&&outTs!==null)?Math.floor((outTs-inTs)/60000):0;
-      if(totalMins<0||totalMins>1440)return {status:400,data:{error:'Attendance duration must be within 24 hours.'}};
-      const lateMins=newIn?calculateLateness(newIn,'11:00',15):0;
-      const extraMins=newOut?calculateExtraMinutes(newOut,'19:00'):0;
-      const status=!newOut?'missing_out':totalMins<240?'half_day':lateMins>0?'late':'present';
+      const total=(inTs!==null&&outTs!==null)?Math.floor((outTs-inTs)/60000):0;
+      if(total<0||total>1440)return {status:400,data:{error:'Attendance duration must be within 24 hours.'}};
+      const late=newIn?calculateLateness(newIn,workStart,grace):0;const extra=newOut?(newOut<newIn?Math.max(0,total-scheduled):calculateExtraMinutes(newOut,workEnd)):0;
+      const finalStatus=!newOut?'missing_out':approvedLeave||total<halfThreshold?'half_day':late>0?'late':'present';
+      const snapshot=JSON.stringify({...saved,work_start_time:schedule.workStartTime,work_end_time:schedule.workEndTime,grace_period_minutes:grace,scheduled_duration_minutes:schedule.scheduledDurationMinutes,half_day_hours:schedule.halfDayHours,weekly_holidays:schedule.weeklyHolidays,attendance_start_time:workStart,attendance_end_time:workEnd,attendance_scheduled_duration_minutes:scheduled,half_day_leave_type:approvedLeave?String(approvedLeave.half_day_type||'first_half'):null});
+      let attendanceRecordId=String(existing?.id||'');
       if(existing){
-        await db.prepare(`UPDATE attendance_records SET
-          in_time=?,out_time=?,
-          in_timestamp=CASE WHEN ?=1 THEN ? ELSE in_timestamp END,
-          out_timestamp=CASE WHEN ?=1 THEN ? ELSE out_timestamp END,
-          in_verified=CASE WHEN ?=1 THEN 0 ELSE in_verified END,
-          out_verified=CASE WHEN ?=1 THEN 0 ELSE out_verified END,
-          in_latitude=CASE WHEN ?=1 THEN NULL ELSE in_latitude END,
-          in_longitude=CASE WHEN ?=1 THEN NULL ELSE in_longitude END,
-          in_accuracy_meters=CASE WHEN ?=1 THEN NULL ELSE in_accuracy_meters END,
-          in_distance_meters=CASE WHEN ?=1 THEN NULL ELSE in_distance_meters END,
-          out_latitude=CASE WHEN ?=1 THEN NULL ELSE out_latitude END,
-          out_longitude=CASE WHEN ?=1 THEN NULL ELSE out_longitude END,
-          out_accuracy_meters=CASE WHEN ?=1 THEN NULL ELSE out_accuracy_meters END,
-          out_distance_meters=CASE WHEN ?=1 THEN NULL ELSE out_distance_meters END,
-          total_duration_minutes=?,late_minutes=?,extra_minutes=?,status=?,updated_at=? WHERE id=?`)
-         .bind(newIn||null,newOut||null,changeIn?1:0,inTs,changeOut?1:0,outTs,
-           changeIn?1:0,changeOut?1:0,...Array(4).fill(changeIn?1:0),...Array(4).fill(changeOut?1:0),
-           totalMins,lateMins,extraMins,status,Date.now(),existing.id).run();
+        statements.push(db.prepare(`UPDATE attendance_records SET in_time=?,out_time=?,schedule_snapshot=?,
+          in_timestamp=CASE WHEN ?=1 THEN ? ELSE in_timestamp END,out_timestamp=CASE WHEN ?=1 THEN ? ELSE out_timestamp END,
+          in_verified=CASE WHEN ?=1 THEN 0 ELSE in_verified END,out_verified=CASE WHEN ?=1 THEN 0 ELSE out_verified END,
+          in_latitude=CASE WHEN ?=1 THEN NULL ELSE in_latitude END,in_longitude=CASE WHEN ?=1 THEN NULL ELSE in_longitude END,
+          in_accuracy_meters=CASE WHEN ?=1 THEN NULL ELSE in_accuracy_meters END,in_distance_meters=CASE WHEN ?=1 THEN NULL ELSE in_distance_meters END,
+          out_latitude=CASE WHEN ?=1 THEN NULL ELSE out_latitude END,out_longitude=CASE WHEN ?=1 THEN NULL ELSE out_longitude END,
+          out_accuracy_meters=CASE WHEN ?=1 THEN NULL ELSE out_accuracy_meters END,out_distance_meters=CASE WHEN ?=1 THEN NULL ELSE out_distance_meters END,
+          total_duration_minutes=?,late_minutes=?,extra_minutes=?,shortfall_minutes=?,status=?,updated_at=?
+          WHERE id=? AND EXISTS(SELECT 1 FROM attendance_corrections WHERE id=? AND status='approved' AND action_token=?)`)
+          .bind(newIn||null,newOut||null,snapshot,changeIn?1:0,inTs,changeOut?1:0,outTs,changeIn?1:0,changeOut?1:0,
+            ...Array(4).fill(changeIn?1:0),...Array(4).fill(changeOut?1:0),total,late,extra,Math.max(0,scheduled-total),finalStatus,now,existing.id,id,token));
       }else{
         const newAttId='att_'+targetUserId+'_'+attDate.replace(/-/g,'');
-        await db.prepare(`INSERT INTO attendance_records
-          (id,user_id,attendance_date,work_mode,in_time,out_time,in_timestamp,out_timestamp,
-           in_verified,out_verified,total_duration_minutes,late_minutes,extra_minutes,status,created_at,updated_at)
-          VALUES(?,?,?,'office',?,?,?,?,0,0,?,?,?,?,?,?)`)
-         .bind(newAttId,targetUserId,attDate,newIn||null,newOut||null,inTs,outTs,
-           totalMins,lateMins,extraMins,status,Date.now(),Date.now()).run();
+        attendanceRecordId=newAttId;
+        statements.push(db.prepare(`INSERT INTO attendance_records(id,user_id,attendance_date,work_mode,in_time,out_time,in_timestamp,out_timestamp,
+          in_verified,out_verified,total_duration_minutes,late_minutes,extra_minutes,shortfall_minutes,status,schedule_snapshot,created_at,updated_at)
+          SELECT ?,?,?,?,?,?,?,?,0,0,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM attendance_corrections WHERE id=? AND status='approved' AND action_token=?)`)
+          .bind(newAttId,targetUserId,attDate,correctionWorkMode,newIn||null,newOut||null,inTs,outTs,total,late,extra,Math.max(0,scheduled-total),finalStatus,snapshot,now,now,id,token));
       }
-
-      await db
-        .prepare(`UPDATE attendance_corrections SET status = 'approved', approved_by = ?, action_timestamp = ? WHERE id = ?`)
-        .bind(user.name, Date.now(), id)
-        .run();
-    } else {
-      await db
-        .prepare(`UPDATE attendance_corrections SET status = 'rejected', approved_by = ?, action_timestamp = ? WHERE id = ?`)
-        .bind(user.name, Date.now(), id)
-        .run();
+      const overtimeNow=Date.now();
+      const overtimePolicyRow=await db.prepare("SELECT overtime_policy FROM office_settings WHERE id='default'").first<{overtime_policy:string}>();
+      const autoApproveOvertime=overtimePolicyRow?.overtime_policy==='auto_approve';
+      statements.push(extra>0
+        ? db.prepare(`INSERT INTO overtime_requests(id,user_id,attendance_record_id,attendance_date,requested_minutes,approved_minutes,reason,status,reviewed_by,action_reason,submitted_at,reviewed_at,created_at,updated_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(attendance_record_id) DO UPDATE SET requested_minutes=excluded.requested_minutes,approved_minutes=excluded.approved_minutes,status=excluded.status,
+            reviewed_by=excluded.reviewed_by,action_reason=excluded.action_reason,reviewed_at=excluded.reviewed_at,updated_at=excluded.updated_at`)
+            .bind('ot_'+crypto.randomUUID(),targetUserId,attendanceRecordId,attDate,extra,autoApproveOvertime?extra:0,'',autoApproveOvertime?'approved':'pending',autoApproveOvertime?'System':null,
+              autoApproveOvertime?'Automatically approved by office overtime policy.':'Attendance correction changed the overtime calculation; fresh review required.',overtimeNow,autoApproveOvertime?overtimeNow:null,overtimeNow,overtimeNow)
+        : db.prepare("UPDATE overtime_requests SET status='cancelled',approved_minutes=0,action_reason='Attendance correction removed calculated overtime.',updated_at=? WHERE attendance_record_id=? AND status IN ('pending','approved')")
+            .bind(overtimeNow,attendanceRecordId));
     }
-
-    await logAudit(db, user, `CORRECTION_${action.toUpperCase()}`, 'attendance_correction', id, {}, context.ip);
-
-    return { status: 200, data: { success: true, message: `Correction request ${action}.` } };
+    const results=await db.batch(statements);
+    if(Number(results[0]?.meta?.changes||0)!==1)return {status:409,data:{error:'Correction was reviewed by another administrator. Refresh and try again.'}};
+    await logAudit(db,user,`CORRECTION_${action.toUpperCase()}`,'attendance_correction',id,{actionReason},context.ip);
+    return {status:200,data:{success:true,message:`Correction request ${action}.`}};
   }
 
   // -------------------------------------------------------------
   // EMPLOYEES MANAGEMENT
   // -------------------------------------------------------------
   if (urlPath === '/api/employees' && normalizedMethod === 'GET') {
-    let sql = 'SELECT id, employee_id, name, email, phone, role, team, designation, manager_id, status, joining_date, created_at FROM users WHERE 1=1';
+    let sql = 'SELECT id, employee_id, name, email, phone, role, team, designation, manager_id, status, joining_date, employment_end_date, created_at FROM users WHERE 1=1';
     const params: unknown[] = [];
 
     if (user.role === 'employee') {
@@ -1552,7 +1774,7 @@ export async function handleApiRequest(
     }
 
     sql += ' ORDER BY employee_id ASC';
-    const list = await db.prepare(sql).bind(...params).all();
+    const list = await db.prepare(sql).bind(...params).all<Record<string, unknown>>();
 
     const employees = user.role === 'super_admin' || user.role === 'hr_admin' ? (list.results || []) :
       (list.results || []).map(({ email, phone, ...safe }) => safe);
@@ -1584,6 +1806,13 @@ export async function handleApiRequest(
       return { status: 400, data: { error: 'Employee ID and Name are required.' } };
     }
     if (password.length < 12) return { status: 400, data: { error: 'Set a unique employee password of at least 12 characters.' } };
+    if (!/^[A-Z0-9_-]{2,32}$/.test(employeeId) || name.length < 2 || name.length > 120 || !isValidDateString(joiningDate))
+      return {status:400,data:{error:'Enter a valid employee ID, full name and joining date.'}};
+    if (!['employee','team_manager','hr_admin','super_admin'].includes(role)) return {status:400,data:{error:'Invalid employee role.'}};
+    if (managerId) {
+      const manager=await db.prepare("SELECT id,role,status FROM users WHERE id=?").bind(managerId).first<{id:string;role:string;status:string}>();
+      if(!manager||manager.status!=='active'||!['team_manager','hr_admin','super_admin'].includes(manager.role))return {status:400,data:{error:'Choose an active manager or administrator.'}};
+    }
 
     // Check duplicate employee_id
     const existing = await db.prepare('SELECT id FROM users WHERE employee_id = ?').bind(employeeId).first();
@@ -1618,27 +1847,278 @@ export async function handleApiRequest(
       )
       .run();
 
-    // Assign leave balances for current year
-    const currentYear = new Date().getFullYear();
-    const categories = (await db.prepare('SELECT id, default_days_per_year FROM leave_categories').all<Record<string, unknown>>()).results || [];
-    for (const c of categories) {
-      await db
-        .prepare(`
-          INSERT OR IGNORE INTO leave_balances (id, user_id, category_id, year, allocated_days, used_days, pending_days)
-          VALUES (?, ?, ?, ?, ?, 0, 0)
-        `)
-        .bind(`bal_${newId}_${c.id}_${currentYear}`, newId, c.id, currentYear, c.default_days_per_year)
-        .run();
-    }
+    // Initialize all current-year balances (including unlimited unpaid-leave tracking).
+    await ensureLeaveBalances(db,newId,Number(todayDateStr.slice(0,4)),joiningDate);
 
     await logAudit(db, user, 'CREATE_EMPLOYEE', 'user', newId, { employeeId, name, role, team }, context.ip);
 
     return { status: 200, data: { success: true, message: `Employee ${name} (${employeeId}) created successfully.` } };
   }
 
+  // Employee-specific HR leave controls. These routes are deliberately
+  // matched before the generic /api/employees/:id PUT/DELETE handlers.
+  const leaveManagementMatch = urlPath.match(/^\/api\/employees\/([^/]+)\/leave-management$/);
+  if (leaveManagementMatch && normalizedMethod === 'GET') {
+    const targetId=leaveManagementMatch[1];
+    const target=await db.prepare('SELECT id,employee_id,name,team,joining_date,employment_end_date,status FROM users WHERE id=?').bind(targetId)
+      .first<Record<string,unknown>>();
+    if(!target)return {status:404,data:{error:'Employee not found.'}};
+    if(user.role==='employee'&&targetId!==user.id)return {status:403,data:{error:'You can only view your own leave records.'}};
+    if(user.role==='team_manager'&&targetId!==user.id&&target.team!==user.team)return {status:403,data:{error:'Employee is outside your team.'}};
+    const currentYear=Number(getDhakaDateString().slice(0,4));
+    const year=Number(query.year||currentYear);
+    if(!Number.isInteger(year)||year<2000||year>2100)return {status:400,data:{error:'Invalid leave year.'}};
+    if(year>=currentYear)await ensureLeaveBalances(db,targetId,year,String(target.joining_date));
+    const [balances,history,transactions,schedule,policy]=await Promise.all([
+      db.prepare(`SELECT lc.id AS category_id,lc.name,lc.color,lc.paid,lc.requires_balance,lc.default_days_per_year,
+        COALESCE((SELECT ee.annual_days FROM employee_leave_entitlements ee WHERE ee.user_id=? AND ee.category_id=lc.id AND ee.effective_from_year<=? ORDER BY ee.effective_from_year DESC LIMIT 1),lc.default_days_per_year) AS annual_entitlement_days,
+        COALESCE(lb.id,'') AS id,COALESCE(lb.year,?) AS year,COALESCE(lb.allocated_days,0) AS allocated_days,
+        COALESCE(lb.used_days,0) AS used_days,COALESCE(lb.pending_days,0) AS pending_days
+        FROM leave_categories lc LEFT JOIN leave_balances lb ON lb.category_id=lc.id AND lb.user_id=? AND lb.year=? ORDER BY lc.name`)
+        .bind(targetId,year,year,targetId,year).all(),
+      db.prepare(`SELECT lr.*,lc.name AS category_name,lc.color FROM leave_requests lr JOIN leave_categories lc ON lc.id=lr.category_id
+        WHERE lr.user_id=? AND lr.start_date<=? AND lr.end_date>=? ORDER BY lr.start_date DESC LIMIT 100`)
+        .bind(targetId,`${year}-12-31`,`${year}-01-01`).all(),
+      db.prepare(`SELECT lt.*,lc.name AS category_name FROM leave_transactions lt JOIN leave_categories lc ON lc.id=lt.category_id
+        WHERE lt.user_id=? AND lt.year=? ORDER BY lt.created_at DESC LIMIT 100`).bind(targetId,year).all(),
+      getEmployeeSchedule(db,targetId),getLeavePolicy(db),
+    ]);
+    return {status:200,data:{employee:target,year,balances:balances.results||[],history:history.results||[],transactions:transactions.results||[],schedule:{...schedule,effectiveFrom:getDhakaDateString()},policy}};
+  }
+
+  const leaveEntitlementMatch=urlPath.match(/^\/api\/employees\/([^/]+)\/leave-entitlements$/);
+  if(leaveEntitlementMatch&&normalizedMethod==='PUT'){
+    if(!['super_admin','hr_admin'].includes(user.role))return {status:403,data:{error:'Only HR Admin or Super Admin can change leave entitlements.'}};
+    const targetId=leaveEntitlementMatch[1];
+    if(targetId===user.id)return {status:403,data:{error:'An administrator cannot change their own leave entitlement. Another HR Admin or Super Admin must make the change.'}};
+    const target=await db.prepare('SELECT id,joining_date FROM users WHERE id=?').bind(targetId).first<{id:string;joining_date:string}>();
+    if(!target)return {status:404,data:{error:'Employee not found.'}};
+    const categoryId=String(body.category_id||'');
+    const year=Number(body.year||getDhakaDateString().slice(0,4));
+    const annualDays=Number(body.annual_days);
+    const reason=String(body.reason||'').trim().slice(0,500);
+    if(!categoryId||!Number.isInteger(year)||year<2000||year>2100||!Number.isFinite(annualDays)||annualDays<0||annualDays>366||reason.length<5)
+      return {status:400,data:{error:'Enter a valid leave category, year, annual allowance between 0 and 366 days, and a reason of at least 5 characters.'}};
+    const category=await db.prepare('SELECT id,default_days_per_year,requires_balance FROM leave_categories WHERE id=?').bind(categoryId)
+      .first<{id:string;default_days_per_year:number;requires_balance:number}>();
+    if(!category)return {status:404,data:{error:'Leave category not found.'}};
+    if(Number(category.requires_balance)!==1)return {status:400,data:{error:'This leave category has no annual quota. Track usage through leave records instead.'}};
+    await ensureLeaveBalances(db,targetId,year,target.joining_date);
+    const [balance,previousOverride,previousBalance,settings,futureBalances,futureOverrides,allocationAdjustmentRows]=await Promise.all([
+      db.prepare('SELECT * FROM leave_balances WHERE user_id=? AND category_id=? AND year=?').bind(targetId,categoryId,year).first<Record<string,unknown>>(),
+      db.prepare('SELECT effective_from_year,annual_days FROM employee_leave_entitlements WHERE user_id=? AND category_id=? AND effective_from_year<=? ORDER BY effective_from_year DESC LIMIT 1')
+        .bind(targetId,categoryId,year).first<{effective_from_year:number;annual_days:number}>(),
+      db.prepare('SELECT allocated_days,used_days,pending_days FROM leave_balances WHERE user_id=? AND category_id=? AND year=?')
+        .bind(targetId,categoryId,year-1).first<{allocated_days:number;used_days:number;pending_days:number}>(),
+      db.prepare("SELECT carry_forward_enabled,carry_forward_limit,prorate_new_joiners FROM office_settings WHERE id='default'")
+        .first<{carry_forward_enabled:number;carry_forward_limit:number;prorate_new_joiners:number}>(),
+      db.prepare('SELECT * FROM leave_balances WHERE user_id=? AND category_id=? AND year>? ORDER BY year ASC')
+        .bind(targetId,categoryId,year).all<Record<string,unknown>>(),
+      db.prepare('SELECT effective_from_year,annual_days FROM employee_leave_entitlements WHERE user_id=? AND category_id=? AND effective_from_year>? ORDER BY effective_from_year ASC')
+        .bind(targetId,categoryId,year).all<{effective_from_year:number;annual_days:number}>(),
+      db.prepare(`SELECT year,SUM(days_delta) AS days_delta FROM leave_transactions WHERE user_id=? AND category_id=?
+        AND transaction_type='adjustment' AND reference_id LIKE 'adjustment:allocation:%' GROUP BY year`)
+        .bind(targetId,categoryId).all<{year:number;days_delta:number}>(),
+    ]);
+    if(!balance)return {status:500,data:{error:'Leave balance could not be initialized.'}};
+    const newOverrides=[...(previousOverride?[previousOverride]:[]),{effective_from_year:year,annual_days:annualDays},...(futureOverrides.results||[])];
+    const annualFor=(targetYear:number)=>{
+      let value=Number(category.default_days_per_year),effective=0;
+      for(const item of newOverrides){if(Number(item.effective_from_year)<=targetYear&&Number(item.effective_from_year)>=effective){value=Number(item.annual_days);effective=Number(item.effective_from_year);}}
+      return value;
+    };
+    const allocationAdjustments=new Map((allocationAdjustmentRows.results||[]).map(row=>[Number(row.year),Number(row.days_delta)||0]));
+    const prorate=Number(settings?.prorate_new_joiners??1)===1;
+    const annualBase=(value:number,targetYear:number)=>prorate?calculateProratedEntitlement(value,target.joining_date,targetYear):
+      (target.joining_date>`${targetYear}-12-31`?0:value);
+    const carryFor=(previous:Record<string,unknown>|null)=>{
+      if(!previous||Number(settings?.carry_forward_enabled??0)!==1)return 0;
+      const remaining=Math.max(0,Number(previous.allocated_days)-Number(previous.used_days)-Number(previous.pending_days));
+      const limit=Number(settings?.carry_forward_limit??0);
+      return limit>0?Math.min(remaining,limit):remaining;
+    };
+    const oldAnnual=Number(previousOverride?.annual_days??category.default_days_per_year);
+    const currentCarry=carryFor(previousBalance||null);
+    const manualAllocationDelta=allocationAdjustments.get(year)||0;
+    const nextAllocated=Math.max(0,annualBase(annualDays,year)+currentCarry+manualAllocationDelta);
+    if(nextAllocated+0.0001<Number(balance.used_days)+Number(balance.pending_days))
+      return {status:409,data:{error:'The new annual entitlement plus carry-forward cannot be lower than leave already used and pending.'}};
+    const now=Date.now();const statements=[db.prepare(`INSERT INTO employee_leave_entitlements(user_id,category_id,effective_from_year,annual_days,reason,updated_by,updated_at)
+      VALUES(?,?,?,?,?,?,?) ON CONFLICT(user_id,category_id,effective_from_year) DO UPDATE SET annual_days=excluded.annual_days,reason=excluded.reason,updated_by=excluded.updated_by,updated_at=excluded.updated_at`)
+      .bind(targetId,categoryId,year,annualDays,reason,user.id,now),
+      db.prepare('UPDATE leave_balances SET allocated_days=? WHERE id=?').bind(nextAllocated,balance.id)];
+    const futureAdjustments:Array<{year:number;annualDays:number;allocatedDays:number;delta:number}>=[];
+    const addAllocationLedger=(ledgerYear:number,delta:number,ledgerReason:string)=>{
+      if(Math.abs(delta)>0.0001)statements.push(db.prepare(`INSERT INTO leave_transactions(id,user_id,category_id,year,transaction_type,days_delta,reference_id,reason,created_by,created_at)
+        VALUES(?,?,?,?, 'allocation', ?, ?, ?, ?, ?)`)
+        .bind('ltx_'+crypto.randomUUID(),targetId,categoryId,ledgerYear,delta,`entitlement:${year}:${ledgerYear}:${crypto.randomUUID()}`,ledgerReason,user.id,now));
+    };
+    addAllocationLedger(year,nextAllocated-Number(balance.allocated_days),reason);
+    let newPrevious:Record<string,unknown>|null={allocated_days:nextAllocated,used_days:balance.used_days,pending_days:balance.pending_days};
+    let previousYear=year;
+    for(const future of futureBalances.results||[]){
+      const futureYear=Number(future.year);
+      if(futureYear!==previousYear+1)newPrevious=null;
+      const newAnnualFuture=annualFor(futureYear);
+      const newFutureCarry=carryFor(newPrevious);
+      const futureManualDelta=allocationAdjustments.get(futureYear)||0;
+      const futureAllocated=Math.max(0,annualBase(newAnnualFuture,futureYear)+newFutureCarry+futureManualDelta);
+      if(futureAllocated+0.0001<Number(future.used_days)+Number(future.pending_days))
+        return {status:409,data:{error:`The entitlement change would overdraw the ${futureYear} leave balance. Adjust the future-year leave or entitlement first.`}};
+      const futureDelta=futureAllocated-Number(future.allocated_days);
+      if(Math.abs(futureDelta)>0.0001){
+        statements.push(db.prepare('UPDATE leave_balances SET allocated_days=? WHERE id=?').bind(futureAllocated,future.id));
+        addAllocationLedger(futureYear,futureDelta,`Inherited entitlement change effective ${year}: ${reason}`);
+      }
+      futureAdjustments.push({year:futureYear,annualDays:newAnnualFuture,allocatedDays:futureAllocated,delta:futureDelta});
+      newPrevious={...future,allocated_days:futureAllocated};previousYear=futureYear;
+    }
+    try{await db.batch(statements);}catch(error){return {status:409,data:{error:error instanceof Error?error.message:'Entitlement changed concurrently. Refresh and retry.'}};}
+    await logAudit(db,user,'SET_LEAVE_ENTITLEMENT','leave_balance',String(balance.id),{targetId,categoryId,year,previousAnnual:oldAnnual,annualDays,previousAllocated:Number(balance.allocated_days),allocated:nextAllocated,delta:nextAllocated-Number(balance.allocated_days),futureAdjustments,reason},context.ip);
+    return {status:200,data:{success:true,annual_days:annualDays,allocated_days:nextAllocated,future_adjustments:futureAdjustments}};
+
+  }
+
+  const leaveAdjustmentMatch=urlPath.match(/^\/api\/employees\/([^/]+)\/leave-adjustments$/);
+  if(leaveAdjustmentMatch&&normalizedMethod==='POST'){
+    if(!['super_admin','hr_admin'].includes(user.role))return {status:403,data:{error:'Only HR Admin or Super Admin can adjust leave balances.'}};
+    const targetId=leaveAdjustmentMatch[1];if(targetId===user.id)return {status:403,data:{error:'An administrator cannot adjust their own leave balance. Another administrator must review the adjustment.'}};const target=await db.prepare('SELECT id,joining_date FROM users WHERE id=?').bind(targetId).first<{id:string;joining_date:string}>();
+    if(!target)return {status:404,data:{error:'Employee not found.'}};
+    const categoryId=String(body.category_id||'');const year=Number(body.year||getDhakaDateString().slice(0,4));
+    const days=Number(body.days);const type=String(body.adjustment_type||'');const reason=String(body.reason||'').trim().slice(0,500);
+    if(!categoryId||!Number.isInteger(year)||year<2000||year>2100||!Number.isFinite(days)||days===0||Math.abs(days)>366||!['allocation','usage'].includes(type)||reason.length<3)
+      return {status:400,data:{error:'Provide a valid category, year, non-zero adjustment, adjustment type and reason.'}};
+    await ensureLeaveBalances(db,targetId,year,target.joining_date);
+    const balance=await db.prepare('SELECT * FROM leave_balances WHERE user_id=? AND category_id=? AND year=?').bind(targetId,categoryId,year)
+      .first<Record<string,unknown>>();
+    if(!balance)return {status:404,data:{error:'Leave balance not found.'}};
+    const category=await db.prepare('SELECT requires_balance FROM leave_categories WHERE id=?').bind(categoryId).first<{requires_balance:number}>();
+    if(!category)return {status:404,data:{error:'Leave category not found.'}};
+    if(Number(category.requires_balance)!==1&&type==='allocation')return {status:400,data:{error:'This leave category does not use an allocated quota.'}};
+    const nextAllocated=Number(balance.allocated_days)+(type==='allocation'?days:0);
+    const nextUsed=Number(balance.used_days)+(type==='usage'?days:0);
+    if(nextAllocated<0||nextUsed<0)return {status:400,data:{error:'Adjustment cannot make the allowance or used leave negative.'}};
+    if(Number(category.requires_balance)===1&&nextAllocated+0.0001<nextUsed+Number(balance.pending_days))
+      return {status:409,data:{error:'Adjustment would exceed the employee’s available leave entitlement.'}};
+    const now=Date.now();const ref=`adjustment:${type}:${crypto.randomUUID()}`;
+    try{await db.batch([
+      db.prepare('UPDATE leave_balances SET allocated_days=?,used_days=? WHERE id=?').bind(nextAllocated,nextUsed,balance.id),
+      db.prepare(`INSERT INTO leave_transactions(id,user_id,category_id,year,transaction_type,days_delta,reference_id,reason,created_by,created_at)
+        VALUES(?,?,?,?, 'adjustment', ?, ?, ?, ?, ?)`)
+        .bind('ltx_'+crypto.randomUUID(),targetId,categoryId,year,days,ref,reason,user.id,now),
+    ]);}catch(error){return {status:409,data:{error:error instanceof Error?error.message:'Balance changed concurrently. Refresh and retry.'}};}
+    await logAudit(db,user,'ADJUST_LEAVE_BALANCE','leave_balance',String(balance.id),{targetId,categoryId,year,type,days,reason},context.ip);
+    return {status:200,data:{success:true,allocated_days:nextAllocated,used_days:nextUsed}};
+  }
+
+  const leaveRecordMatch=urlPath.match(/^\/api\/employees\/([^/]+)\/leave-records$/);
+  if(leaveRecordMatch&&normalizedMethod==='POST'){
+    if(!['super_admin','hr_admin'].includes(user.role))return {status:403,data:{error:'Only HR Admin or Super Admin can record leave for an employee.'}};
+    const targetId=leaveRecordMatch[1];if(targetId===user.id)return {status:403,data:{error:'An administrator cannot record their own leave. Another administrator must record it.'}};const employee=await db.prepare('SELECT id,joining_date,employment_end_date,status FROM users WHERE id=?').bind(targetId)
+      .first<Record<string,unknown>>();
+    if(!employee)return {status:404,data:{error:'Employee not found.'}};
+    const categoryId=String(body.category_id||'');const startDate=String(body.start_date||'');const endDate=String(body.end_date||'');
+    const isHalfDay=body.is_half_day===true||Number(body.is_half_day)===1;const reason=String(body.reason||'').trim().slice(0,1000);
+    if(!categoryId||!isValidDateString(startDate)||!isValidDateString(endDate)||endDate<startDate||reason.length<3||
+      (isHalfDay&&(!['first_half','second_half'].includes(String(body.half_day_type||'first_half')))))
+      return {status:400,data:{error:'Provide a valid category, date range, half-day period and reason for the recorded leave.'}};
+    if(endDate>todayDateStr)return {status:400,data:{error:'Manual leave records are for leave already taken. Use a normal leave request for future dates.'}};
+    if(startDate<String(employee.joining_date)||(employee.employment_end_date&&endDate>String(employee.employment_end_date)))
+      return {status:400,data:{error:'Leave dates must fall within the employee’s employment dates.'}};
+    const category=await db.prepare('SELECT * FROM leave_categories WHERE id=?').bind(categoryId).first<Record<string,unknown>>();
+    if(!category)return {status:404,data:{error:'Leave category not found.'}};
+    const scheduleTimeline=await getEmployeeScheduleTimeline(db,targetId);const schedule=scheduleTimeline.forDate(startDate);const policy=await getLeavePolicy(db);const holidays=await getHolidaysInRange(db,startDate,endDate);
+    let breakdown:DateBreakdown;let calculationSnapshot='';
+    try{const calculation=calculateLeaveDetails({startDate,endDate,isHalfDay,weeklyHolidays:schedule.weeklyHolidays,weeklyHolidaysForDate:date=>scheduleTimeline.forDate(date).weeklyHolidays,holidays,
+      excludeWeeklyHolidays:policy.excludeWeeklyHolidays,excludePublicHolidays:policy.excludePublicHolidays});breakdown=calculation.breakdown;
+      calculationSnapshot=JSON.stringify({version:1,policy:{excludeWeeklyHolidays:policy.excludeWeeklyHolidays,excludePublicHolidays:policy.excludePublicHolidays},
+        chargeableDates:calculation.chargeableDates,excludedDates:calculation.excludedDates});}
+    catch(error){return {status:400,data:{error:error instanceof Error?error.message:'Invalid leave range.'}};}
+    const daysCount=Object.values(breakdown).reduce((sum,n)=>sum+n,0);
+    if(daysCount<=0)return {status:400,data:{error:'The selected dates contain no chargeable working days under the current holiday and weekly-off policy.'}};
+    const attendanceConflict=await db.prepare('SELECT attendance_date,total_duration_minutes,out_time FROM attendance_records WHERE user_id=? AND attendance_date BETWEEN ? AND ? LIMIT 1')
+      .bind(targetId,startDate,endDate).first<{attendance_date:string;total_duration_minutes:number;out_time?:string|null}>();
+    if(attendanceConflict){
+      if(!isHalfDay||attendanceConflict.attendance_date!==startDate||!attendanceConflict.out_time)
+        return {status:409,data:{error:`Attendance is already recorded on ${attendanceConflict.attendance_date}. Only a completed half-day shift can be paired with half-day leave.`}};
+      const daySchedule=await getEmployeeSchedule(db,targetId,startDate);
+      if(Number(attendanceConflict.total_duration_minutes||0)>daySchedule.halfDayHours*60)
+        return {status:409,data:{error:'The recorded work duration exceeds the configured half-day threshold; this date cannot be recorded as half-day leave.'}};
+    }
+    const overlap=await db.prepare(`SELECT id FROM leave_requests WHERE user_id=? AND status IN ('pending','approved') AND start_date<=? AND end_date>=? LIMIT 1`)
+      .bind(targetId,endDate,startDate).first();
+    if(overlap)return {status:409,data:{error:'An active leave request already overlaps these dates.'}};
+    const remote=await db.prepare(`SELECT id FROM remote_requests WHERE user_id=? AND status IN ('pending','approved') AND request_date BETWEEN ? AND ? LIMIT 1`)
+      .bind(targetId,startDate,endDate).first();
+    if(remote)return {status:409,data:{error:'An active remote-work request conflicts with these dates.'}};
+    for(const [yearText,days] of Object.entries(breakdown)){
+      const year=Number(yearText);await ensureLeaveBalances(db,targetId,year,String(employee.joining_date));
+      if(Number(category.requires_balance??1)===1){
+        const balance=await db.prepare('SELECT allocated_days,used_days,pending_days FROM leave_balances WHERE user_id=? AND category_id=? AND year=?')
+          .bind(targetId,categoryId,year).first<Record<string,unknown>>();
+        const remaining=Number(balance?.allocated_days||0)-Number(balance?.used_days||0)-Number(balance?.pending_days||0);
+        if(!balance||days>remaining+0.0001)return {status:409,data:{error:`Insufficient ${String(category.name)} balance for ${year}. Adjust entitlement or record this as unpaid leave.`}};
+      }
+    }
+    const id='lvr_'+crypto.randomUUID();const token=crypto.randomUUID();const now=Date.now();
+    const statements=[db.prepare(`INSERT INTO leave_requests(id,user_id,category_id,start_date,end_date,is_half_day,half_day_type,days_count,days_by_year,reason,status,approved_by,action_reason,action_timestamp,action_token,source,created_by,created_at,calculation_snapshot)
+      VALUES(?,?,?,?,?,?,?,?,?,?,'approved',?,?,?,?,'admin_recorded',?,?,?)`)
+      .bind(id,targetId,categoryId,startDate,endDate,isHalfDay?1:0,isHalfDay?String(body.half_day_type||'first_half'):null,daysCount,JSON.stringify(breakdown),reason,user.name,reason,now,token,user.id,now,calculationSnapshot)];
+    for(const [yearText,days] of Object.entries(breakdown)){
+      const year=Number(yearText);
+      statements.push(db.prepare('UPDATE leave_balances SET used_days=used_days+? WHERE user_id=? AND category_id=? AND year=?').bind(days,targetId,categoryId,year));
+      statements.push(db.prepare(`INSERT INTO leave_transactions(id,user_id,category_id,year,transaction_type,days_delta,reference_id,reason,created_by,created_at)
+        VALUES(?,?,?,?, 'leave_taken', ?, ?, ?, ?, ?)`)
+        .bind('ltx_'+crypto.randomUUID(),targetId,categoryId,year,-days,id,reason,user.id,now));
+    }
+    try{await db.batch(statements);}catch(error){return {status:409,data:{error:error instanceof Error?error.message:'Could not record leave.'}};}
+    await logAudit(db,user,'RECORD_EMPLOYEE_LEAVE','leave',id,{targetId,categoryId,startDate,endDate,daysCount,breakdown,reason},context.ip);
+    return {status:201,data:{success:true,days_count:daysCount,days_by_year:breakdown}};
+  }
+
+  const leaveScheduleMatch=urlPath.match(/^\/api\/employees\/([^/]+)\/leave-schedule$/);
+  if(leaveScheduleMatch&&normalizedMethod==='PUT'){
+    if(!['super_admin','hr_admin'].includes(user.role))return {status:403,data:{error:'Only HR Admin or Super Admin can change employee schedules.'}};
+    const targetId=leaveScheduleMatch[1];const target=await db.prepare('SELECT id FROM users WHERE id=?').bind(targetId).first();
+    if(!target)return {status:404,data:{error:'Employee not found.'}};
+    const effectiveFrom=String(body.effective_from||getDhakaDateString());
+    if(!isValidDateString(effectiveFrom))return {status:400,data:{error:'Choose a valid schedule effective date.'}};
+    const existingHistory=await db.prepare('SELECT id FROM employee_work_schedule_history WHERE user_id=? LIMIT 1').bind(targetId).first();
+    const current=await getEmployeeSchedule(db,targetId,effectiveFrom);
+    const weekly=Array.isArray(body.weekly_holidays)?body.weekly_holidays:current.weeklyHolidays;
+    const validDays=['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+    if(!Array.isArray(weekly)||weekly.some(day=>!validDays.includes(String(day))))return {status:400,data:{error:'Choose valid weekly holiday days.'}};
+    const start=String(body.work_start_time||current.workStartTime);const end=String(body.work_end_time||current.workEndTime);
+    const grace=body.grace_period_minutes===undefined?current.gracePeriodMinutes:Number(body.grace_period_minutes);
+    const half=body.half_day_hours===undefined?current.halfDayHours:Number(body.half_day_hours);
+    const duration=body.scheduled_duration_minutes===undefined?current.scheduledDurationMinutes:Number(body.scheduled_duration_minutes);
+    const startMinutes=Number(start.slice(0,2))*60+Number(start.slice(3));const endMinutes=Number(end.slice(0,2))*60+Number(end.slice(3));
+    const shiftMinutes=endMinutes-startMinutes;
+    if(!/^([01]\d|2[0-3]):[0-5]\d$/.test(start)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(end)||endMinutes<=startMinutes||!Number.isInteger(grace)||grace<0||grace>240||!Number.isFinite(half)||half<=0||half*60>=duration||!Number.isInteger(duration)||duration<60||duration>shiftMinutes||new Set(weekly).size===7)
+      return {status:400,data:{error:'Enter valid working hours, a valid grace period, a daily duration within the shift, and a half-day threshold shorter than the scheduled day.'}};
+    const weeklyJson=JSON.stringify([...new Set(weekly)]);const now=Date.now();
+    const statements=[db.prepare(`INSERT INTO employee_work_schedules(user_id,weekly_holidays_json,work_start_time,work_end_time,grace_period_minutes,scheduled_duration_minutes,half_day_hours,updated_by,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET weekly_holidays_json=excluded.weekly_holidays_json,
+      work_start_time=excluded.work_start_time,work_end_time=excluded.work_end_time,grace_period_minutes=excluded.grace_period_minutes,
+      scheduled_duration_minutes=excluded.scheduled_duration_minutes,half_day_hours=excluded.half_day_hours,updated_by=excluded.updated_by,updated_at=excluded.updated_at`)
+      .bind(targetId,weeklyJson,start,end,grace,duration,half,user.id,now)];
+    if(!existingHistory&&effectiveFrom>'1970-01-01'){
+      statements.push(db.prepare(`INSERT OR IGNORE INTO employee_work_schedule_history(id,user_id,effective_from,weekly_holidays_json,work_start_time,work_end_time,grace_period_minutes,scheduled_duration_minutes,half_day_hours,updated_by,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?)`).bind('sch_base_'+targetId,targetId,'1970-01-01',JSON.stringify(current.weeklyHolidays),current.workStartTime,current.workEndTime,current.gracePeriodMinutes,current.scheduledDurationMinutes,current.halfDayHours,user.id,now));
+    }
+    statements.push(db.prepare(`INSERT INTO employee_work_schedule_history(id,user_id,effective_from,weekly_holidays_json,work_start_time,work_end_time,grace_period_minutes,scheduled_duration_minutes,half_day_hours,updated_by,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id,effective_from) DO UPDATE SET weekly_holidays_json=excluded.weekly_holidays_json,
+      work_start_time=excluded.work_start_time,work_end_time=excluded.work_end_time,grace_period_minutes=excluded.grace_period_minutes,
+      scheduled_duration_minutes=excluded.scheduled_duration_minutes,half_day_hours=excluded.half_day_hours,updated_by=excluded.updated_by,updated_at=excluded.updated_at`)
+      .bind('sch_'+crypto.randomUUID(),targetId,effectiveFrom,weeklyJson,start,end,grace,duration,half,user.id,now));
+    try{await db.batch(statements);}catch(error){return {status:409,data:{error:error instanceof Error?error.message:'Unable to save employee schedule.'}};}
+    await logAudit(db,user,'UPDATE_EMPLOYEE_SCHEDULE','employee_schedule',targetId,{effectiveFrom,weeklyHolidays:weekly,start,end,grace,duration,half},context.ip);
+    return {status:200,data:{success:true}};
+  }
+
   // Permanent deletion is only available for ordinary employees with no
   // business records. The D1 database preserves historical records otherwise.
-  if (urlPath.startsWith('/api/employees/') && normalizedMethod === 'DELETE') {
+  if (/^\/api\/employees\/[^/]+$/.test(urlPath) && normalizedMethod === 'DELETE') {
     if (user.role !== 'super_admin') return { status: 403, data: { error: 'Only the Super Admin can delete employees.' } };
     const targetId = urlPath.slice('/api/employees/'.length);
     const target = await db.prepare('SELECT id, employee_id, name, role FROM users WHERE id = ?')
@@ -1655,34 +2135,97 @@ export async function handleApiRequest(
     if (String(body.confirm_employee_id || '').trim().toUpperCase() !== target.employee_id.toUpperCase()) {
       return { status: 400, data: { error: 'Type the exact Employee ID to confirm deletion.' } };
     }
-    const blockers = await db.prepare(`SELECT
-      (SELECT COUNT(*) FROM attendance_records WHERE user_id = ?) AS attendance,
-      (SELECT COUNT(*) FROM leave_requests WHERE user_id = ?) AS leaves,
-      (SELECT COUNT(*) FROM remote_requests WHERE user_id = ?) AS remote,
-      (SELECT COUNT(*) FROM attendance_corrections WHERE user_id = ?) AS corrections,
-      (SELECT COUNT(*) FROM users WHERE manager_id = ?) AS reports,
-      (SELECT COUNT(*) FROM leave_balances WHERE user_id = ? AND (used_days > 0 OR pending_days > 0)) AS leave_usage`)
-      .bind(target.id, target.id, target.id, target.id, target.id, target.id).first<Record<string, number>>();
+    const blockerQuery = `SELECT
+      (SELECT COUNT(*) FROM attendance_records WHERE user_id=?) AS attendance,
+      (SELECT COUNT(*) FROM leave_requests WHERE user_id=?) AS leaves,
+      (SELECT COUNT(*) FROM remote_requests WHERE user_id=?) AS remote,
+      (SELECT COUNT(*) FROM attendance_corrections WHERE user_id=?) AS corrections,
+      (SELECT COUNT(*) FROM users WHERE manager_id=?) AS reports,
+      (SELECT COUNT(*) FROM leave_balances WHERE user_id=? AND (used_days>0 OR pending_days>0)) AS leave_usage,
+      (SELECT COUNT(*) FROM leave_transactions WHERE created_by=?) AS leave_transaction_audit,
+      (SELECT COUNT(*) FROM leave_transactions WHERE user_id=? AND transaction_type<>'allocation') AS employee_leave_ledger,
+      (SELECT COUNT(*) FROM employee_leave_entitlements WHERE user_id=?) AS employee_leave_entitlements,
+      (SELECT COUNT(*) FROM employee_work_schedules WHERE user_id=?) AS employee_schedule_records,
+      (SELECT COUNT(*) FROM employee_work_schedule_history WHERE user_id=?) AS employee_schedule_history_records,
+      (SELECT COUNT(*) FROM employee_work_schedules WHERE updated_by=?) AS employee_schedule_audit,
+      (SELECT COUNT(*) FROM employee_work_schedule_history WHERE updated_by=?) AS schedule_history_audit,
+      (SELECT COUNT(*) FROM crm_leads WHERE assigned_to_user_id=? OR (created_by_type='office' AND created_by_id=?) OR (referrer_type='office' AND referrer_id=?) OR referral_reviewed_by=?) AS crm_leads,
+      (SELECT COUNT(*) FROM crm_lead_profiles WHERE last_reviewed_by=?) AS crm_profile_reviews,
+      (SELECT COUNT(*) FROM crm_lead_history WHERE actor_id=?) AS crm_lead_history,
+      (SELECT COUNT(*) FROM crm_lead_followups WHERE created_by_id=?) AS crm_followups,
+      (SELECT COUNT(*) FROM crm_lead_contacts WHERE confirmed_by=?) AS crm_contact_verifications,
+      (SELECT COUNT(*) FROM crm_leads WHERE consent_verified_by=?) AS crm_consent_verifications,
+      (SELECT COUNT(*) FROM crm_agent_task_history WHERE actor_id=?) AS crm_task_history,
+      (SELECT COUNT(*) FROM crm_lead_followups WHERE created_by_type='office' AND created_by_id=?) AS crm_followups,
+      (SELECT COUNT(*) FROM crm_lead_history WHERE actor_type='office' AND actor_id=?) AS crm_history,
+      (SELECT COUNT(*) FROM crm_delegations WHERE user_id=?) AS crm_delegations,
+      (SELECT COUNT(*) FROM crm_agent_tasks WHERE assigned_by=?) AS crm_tasks,
+      (SELECT COUNT(*) FROM crm_agent_task_history WHERE actor_type='office' AND actor_id=?) AS crm_task_history,
+      (SELECT COUNT(*) FROM crm_applications WHERE created_by=? OR updated_by=?) AS crm_applications,
+      (SELECT COUNT(*) FROM crm_import_batches WHERE imported_by=?) AS crm_imports,
+      (SELECT COUNT(*) FROM crm_application_history WHERE actor_id=?) AS crm_application_history,
+      (SELECT COUNT(*) FROM amb_program_managers WHERE user_id=?) AS ambassador_manager,
+      (SELECT COUNT(*) FROM amb_campaigns WHERE created_by=?) AS ambassador_campaigns,
+      (SELECT COUNT(*) FROM amb_submissions WHERE reviewed_by=?) AS ambassador_reviews,
+      (SELECT COUNT(*) FROM amb_review_events WHERE reviewer_id=?) AS ambassador_review_events,
+      (SELECT COUNT(*) FROM amb_recognition_awards WHERE awarded_by=?) AS ambassador_awards,
+      (SELECT COUNT(*) FROM amb_notification_preferences WHERE owner_type='manager' AND owner_id=?) AS manager_notification_preferences,
+      (SELECT COUNT(*) FROM amb_notifications WHERE owner_type='manager' AND owner_id=?) AS manager_notifications,
+      (SELECT COUNT(*) FROM amb_push_subscriptions WHERE owner_type='manager' AND owner_id=?) AS manager_push_subscriptions,
+      (SELECT COUNT(*) FROM audit_logs WHERE user_id=?) AS audit_history`;
+    const blockers = await db.prepare(blockerQuery).bind(...Array(41).fill(target.id)).first<Record<string, number>>();
     if (blockers && Object.values(blockers).some(x => Number(x) > 0)) {
-      return { status: 409, data: { error: 'Employee has attendance, leave, correction, remote-work, balance usage or reporting records. Deactivate instead to preserve history.', blockers } };
+      return { status: 409, data: { error: 'Employee has records or references in attendance, leave, CRM, Campus Hub, notifications or audit history. Deactivate instead to preserve history.', blockers } };
     }
     // Recheck every blocker in the DELETE itself to avoid a race with a new punch/request.
-    const result = await db.prepare(`DELETE FROM users WHERE id = ? AND role = 'employee'
-      AND NOT EXISTS (SELECT 1 FROM attendance_records WHERE user_id = ?)
-      AND NOT EXISTS (SELECT 1 FROM leave_requests WHERE user_id = ?)
-      AND NOT EXISTS (SELECT 1 FROM remote_requests WHERE user_id = ?)
-      AND NOT EXISTS (SELECT 1 FROM attendance_corrections WHERE user_id = ?)
-      AND NOT EXISTS (SELECT 1 FROM users WHERE manager_id = ?)
-      AND NOT EXISTS (SELECT 1 FROM leave_balances WHERE user_id = ? AND (used_days > 0 OR pending_days > 0))`)
-      .bind(target.id, target.id, target.id, target.id, target.id, target.id, target.id).run();
+    const deleteSql = `DELETE FROM users WHERE id=? AND role='employee'
+      AND NOT EXISTS(SELECT 1 FROM attendance_records WHERE user_id=?)
+      AND NOT EXISTS(SELECT 1 FROM leave_requests WHERE user_id=?)
+      AND NOT EXISTS(SELECT 1 FROM remote_requests WHERE user_id=?)
+      AND NOT EXISTS(SELECT 1 FROM attendance_corrections WHERE user_id=?)
+      AND NOT EXISTS(SELECT 1 FROM users WHERE manager_id=?)
+      AND NOT EXISTS(SELECT 1 FROM leave_balances WHERE user_id=? AND (used_days>0 OR pending_days>0))
+      AND NOT EXISTS(SELECT 1 FROM leave_transactions WHERE created_by=?)
+      AND NOT EXISTS(SELECT 1 FROM leave_transactions WHERE user_id=? AND transaction_type<>'allocation')
+      AND NOT EXISTS(SELECT 1 FROM employee_leave_entitlements WHERE user_id=?)
+      AND NOT EXISTS(SELECT 1 FROM employee_work_schedules WHERE user_id=?)
+      AND NOT EXISTS(SELECT 1 FROM employee_work_schedule_history WHERE user_id=?)
+      AND NOT EXISTS(SELECT 1 FROM employee_work_schedules WHERE updated_by=?)
+      AND NOT EXISTS(SELECT 1 FROM employee_work_schedule_history WHERE updated_by=?)
+      AND NOT EXISTS(SELECT 1 FROM crm_leads WHERE assigned_to_user_id=? OR (created_by_type='office' AND created_by_id=?) OR (referrer_type='office' AND referrer_id=?) OR referral_reviewed_by=?)
+      AND NOT EXISTS(SELECT 1 FROM crm_lead_profiles WHERE last_reviewed_by=?)
+      AND NOT EXISTS(SELECT 1 FROM crm_lead_history WHERE actor_id=?)
+      AND NOT EXISTS(SELECT 1 FROM crm_lead_followups WHERE created_by_id=?)
+      AND NOT EXISTS(SELECT 1 FROM crm_lead_contacts WHERE confirmed_by=?)
+      AND NOT EXISTS(SELECT 1 FROM crm_leads WHERE consent_verified_by=?)
+      AND NOT EXISTS(SELECT 1 FROM crm_agent_task_history WHERE actor_id=?)
+      AND NOT EXISTS(SELECT 1 FROM crm_lead_followups WHERE created_by_type='office' AND created_by_id=?)
+      AND NOT EXISTS(SELECT 1 FROM crm_lead_history WHERE actor_type='office' AND actor_id=?)
+      AND NOT EXISTS(SELECT 1 FROM crm_delegations WHERE user_id=?)
+      AND NOT EXISTS(SELECT 1 FROM crm_agent_tasks WHERE assigned_by=?)
+      AND NOT EXISTS(SELECT 1 FROM crm_agent_task_history WHERE actor_type='office' AND actor_id=?)
+      AND NOT EXISTS(SELECT 1 FROM crm_applications WHERE created_by=? OR updated_by=?)
+      AND NOT EXISTS(SELECT 1 FROM crm_import_batches WHERE imported_by=?)
+      AND NOT EXISTS(SELECT 1 FROM crm_application_history WHERE actor_id=?)
+      AND NOT EXISTS(SELECT 1 FROM amb_program_managers WHERE user_id=?)
+      AND NOT EXISTS(SELECT 1 FROM amb_campaigns WHERE created_by=?)
+      AND NOT EXISTS(SELECT 1 FROM amb_submissions WHERE reviewed_by=?)
+      AND NOT EXISTS(SELECT 1 FROM amb_review_events WHERE reviewer_id=?)
+      AND NOT EXISTS(SELECT 1 FROM amb_recognition_awards WHERE awarded_by=?)
+      AND NOT EXISTS(SELECT 1 FROM amb_notification_preferences WHERE owner_type='manager' AND owner_id=?)
+      AND NOT EXISTS(SELECT 1 FROM amb_notifications WHERE owner_type='manager' AND owner_id=?)
+      AND NOT EXISTS(SELECT 1 FROM amb_push_subscriptions WHERE owner_type='manager' AND owner_id=?)
+      AND NOT EXISTS(SELECT 1 FROM audit_logs WHERE user_id=?)`;
+    const result = await db.prepare(deleteSql).bind(...Array(42).fill(target.id)).run();
+
     if (result.meta?.changes !== undefined && Number(result.meta.changes) !== 1) {
       return { status: 409, data: { error: 'Employee data changed. Please refresh and try again.' } };
     }
     await logAudit(db, user, 'DELETE_EMPLOYEE', 'user', target.id, { deleted_employee_id: target.employee_id, deleted_name: target.name }, context.ip);
-    return { status: 200, data: { success: true, message: `Demo employee ${target.employee_id} permanently deleted.` } };
+    return { status: 200, data: { success: true, message: `Employee ${target.employee_id} permanently deleted.` } };
   }
 
-  if (urlPath.startsWith('/api/employees/') && normalizedMethod === 'PUT') {
+  if (/^\/api\/employees\/[^/]+$/.test(urlPath) && normalizedMethod === 'PUT') {
     if (user.role !== 'super_admin' && user.role !== 'hr_admin') {
       return { status: 403, data: { error: 'Unauthorized.' } };
     }
@@ -1710,30 +2253,46 @@ export async function handleApiRequest(
       return { status: 403, data: { error: 'Only Super Admin can grant administrative privileges.' } };
     }
 
-    const name = body.name ? String(body.name).trim() : String(targetUser.name);
+    const name = body.name !== undefined ? String(body.name).trim() : String(targetUser.name);
     const email = body.email !== undefined ? (body.email ? String(body.email).trim() : null) : targetUser.email;
     const phone = body.phone !== undefined ? (body.phone ? String(body.phone).trim() : null) : targetUser.phone;
-    const team = body.team ? String(body.team).trim() : String(targetUser.team);
-    const designation = body.designation ? String(body.designation).trim() : String(targetUser.designation);
+    const team = body.team !== undefined ? String(body.team).trim() : String(targetUser.team);
+    const designation = body.designation !== undefined ? String(body.designation).trim() : String(targetUser.designation);
     const role = (user.role === 'super_admin' && body.role) ? String(body.role) : String(targetUser.role);
     const status = body.status ? String(body.status) : String(targetUser.status);
     const joiningDate = body.joining_date ? String(body.joining_date) : String(targetUser.joining_date);
+    let employmentEndDate = body.employment_end_date !== undefined ? (body.employment_end_date ? String(body.employment_end_date) : null) : (targetUser.employment_end_date ? String(targetUser.employment_end_date) : null);
+    if(status==='inactive'&&!employmentEndDate)employmentEndDate=todayDateStr;
+    if(status==='active'&&String(targetUser.status)==='inactive'&&body.employment_end_date===undefined)employmentEndDate=null;
+    const managerId = body.manager_id !== undefined ? (body.manager_id ? String(body.manager_id) : null) : targetUser.manager_id;
+    if(name.length<2||name.length>120||!isValidDateString(joiningDate)||!['active','inactive'].includes(status)||!['super_admin','hr_admin','team_manager','employee'].includes(role))
+      return {status:400,data:{error:'Enter valid employee details, role and employment status.'}};
+    if(employmentEndDate&&(!isValidDateString(String(employmentEndDate))||String(employmentEndDate)<joiningDate))
+      return {status:400,data:{error:'Employment end date must be a valid date on or after joining date.'}};
+    if(managerId===targetId)return {status:400,data:{error:'An employee cannot report to themselves.'}};
+    if(managerId){
+      if(managerId===targetId)return {status:400,data:{error:'An employee cannot be their own reporting manager.'}};
+      const manager=await db.prepare('SELECT id,role,status FROM users WHERE id=?').bind(managerId).first<{id:string;role:string;status:string}>();
+      if(!manager||manager.status!=='active'||!['team_manager','hr_admin','super_admin'].includes(manager.role))return {status:400,data:{error:'Choose an active manager or administrator.'}};
+      const cycle=await db.prepare(`WITH RECURSIVE descendants(id) AS (
+        SELECT id FROM users WHERE manager_id=? UNION SELECT u.id FROM users u JOIN descendants d ON u.manager_id=d.id
+      ) SELECT id FROM descendants WHERE id=? LIMIT 1`).bind(targetId,managerId).first();
+      if(cycle)return {status:400,data:{error:'This reporting assignment would create a manager hierarchy cycle.'}};
+    }
 
-    await db
-      .prepare(`
-        UPDATE users
-        SET name = ?, email = ?, phone = ?, team = ?, designation = ?,
-            role = ?, status = ?, joining_date = ?, updated_at = ?
-        WHERE id = ?
-      `)
-      .bind(name, email, phone, team, designation, role, status, joiningDate, Date.now(), targetId)
-      .run();
+    await db.prepare(`UPDATE users SET name=?,email=?,phone=?,team=?,designation=?,role=?,status=?,joining_date=?,employment_end_date=?,manager_id=?,updated_at=? WHERE id=?`)
+      .bind(name,email,phone,team,designation,role,status,joiningDate,employmentEndDate,managerId,Date.now(),targetId).run();
+    // Account status, role or employment-boundary changes revoke all existing sessions.
+    if(status!=='active'||role!==String(targetUser.role)||joiningDate!==String(targetUser.joining_date)||String(employmentEndDate||'')!==String(targetUser.employment_end_date||''))
+      await db.prepare('DELETE FROM sessions WHERE user_id=?').bind(targetId).run();
 
     if (status !== 'active' || role === 'employee') {
       await db.prepare('DELETE FROM amb_program_managers WHERE user_id=?').bind(targetId).run();
       await db.prepare("DELETE FROM amb_push_subscriptions WHERE owner_type='manager' AND owner_id=?").bind(targetId).run();
     }
-    await logAudit(db, user, 'UPDATE_EMPLOYEE', 'user', targetId, { name, role, status, team }, context.ip);
+    if(status==='active'&&String(targetUser.status)!=='active'&&(!employmentEndDate||employmentEndDate>=todayDateStr))
+      await ensureLeaveBalances(db,targetId,Number(todayDateStr.slice(0,4)),joiningDate);
+    await logAudit(db, user, 'UPDATE_EMPLOYEE', 'user', targetId, { name, role, status, team, joiningDate, employmentEndDate, managerId }, context.ip);
 
     return { status: 200, data: { success: true, message: 'Employee updated successfully.' } };
   }
@@ -1772,47 +2331,64 @@ export async function handleApiRequest(
   }
 
   if (urlPath === '/api/settings' && normalizedMethod === 'PUT') {
-    if (user.role !== 'super_admin') {
-      return { status: 403, data: { error: 'Only Super Admin can modify organization and office policies.' } };
+    if (user.role !== 'super_admin') return { status: 403, data: { error: 'Only Super Admin can modify organization and office policies.' } };
+    const companyName=String(body.company_name||'Boss Technologies Ltd').trim();
+    const officeName=String(body.office_name||'Dhaka Headquarters').trim();
+    const officeLatitude=Number(body.office_latitude);const officeLongitude=Number(body.office_longitude);
+    const permittedRadius=Number(body.permitted_radius_meters);const maxGpsAccuracy=Number(body.max_gps_accuracy_meters);
+    const workStartTime=String(body.work_start_time||'11:00');const workEndTime=String(body.work_end_time||'19:00');
+    const graceMinutes=body.grace_period_minutes===undefined?15:Number(body.grace_period_minutes);
+    const weekly=Array.isArray(body.weekly_holidays)?body.weekly_holidays:parseWeeklyHolidays(body.weekly_holidays);
+    const validDays=['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+    const excludeWeekly=body.exclude_weekly_holidays_from_leave===undefined?1:(body.exclude_weekly_holidays_from_leave?1:0);
+    const excludePublic=body.exclude_public_holidays_from_leave===undefined?1:(body.exclude_public_holidays_from_leave?1:0);
+    const carryForward=body.carry_forward_enabled?1:0;const carryLimit=body.carry_forward_limit===undefined?0:Number(body.carry_forward_limit);
+    const prorate=body.prorate_new_joiners===undefined?1:(body.prorate_new_joiners?1:0);
+    const halfDayHours=body.half_day_hours===undefined?4:Number(body.half_day_hours);
+    const overtimePolicy=body.overtime_policy===undefined?'approval_required':String(body.overtime_policy);
+    if(companyName.length<2||officeName.length<2||!Number.isFinite(officeLatitude)||Math.abs(officeLatitude)>90||!Number.isFinite(officeLongitude)||Math.abs(officeLongitude)>180||
+      !Number.isInteger(permittedRadius)||permittedRadius<50||permittedRadius>5000||!Number.isInteger(maxGpsAccuracy)||maxGpsAccuracy<1||maxGpsAccuracy>1000||
+      !/^([01]\d|2[0-3]):[0-5]\d$/.test(workStartTime)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(workEndTime)||workStartTime===workEndTime||
+      !Number.isInteger(graceMinutes)||graceMinutes<0||graceMinutes>240||!Array.isArray(weekly)||weekly.some(day=>!validDays.includes(String(day)))||new Set(weekly).size===7||
+      !Number.isFinite(halfDayHours)||halfDayHours<=0||halfDayHours>12||!['approval_required','auto_approve'].includes(overtimePolicy)||!Number.isFinite(carryLimit)||carryLimit<0||carryLimit>366)
+      return {status:400,data:{error:'One or more office or leave policy values are invalid. Grace period may be zero; GPS radius must be 50–5000m.'}};
+    const startMinutes=Number(workStartTime.slice(0,2))*60+Number(workStartTime.slice(3));
+    const endMinutes=Number(workEndTime.slice(0,2))*60+Number(workEndTime.slice(3));
+    if(endMinutes<=startMinutes)return {status:400,data:{error:'End time must be later than start time. Overnight shifts are not supported in this attendance policy.'}};
+    const duration=endMinutes-startMinutes;
+    if(halfDayHours*60>=duration)return {status:400,data:{error:'Half-day threshold must be shorter than the scheduled working day.'}};
+    const settingsNow=Date.now();const effectiveDate=todayDateStr;const weeklyJson=JSON.stringify([...new Set(weekly)]);
+    const oldSchedule=await db.prepare("SELECT work_start_time,work_end_time,scheduled_duration_minutes,grace_period_minutes,weekly_holidays,half_day_hours FROM office_settings WHERE id='default'")
+      .first<{work_start_time:string;work_end_time:string;scheduled_duration_minutes:number;grace_period_minutes:number;weekly_holidays:string;half_day_hours:number}>();
+    const usersForGlobalSchedule=(await db.prepare("SELECT id FROM users WHERE role<>'super_admin'").all<{id:string}>()).results||[];
+    const customSchedules=(await db.prepare('SELECT user_id FROM employee_work_schedules').all<{user_id:string}>()).results||[];
+    const customScheduleIds=new Set(customSchedules.map(row=>String(row.user_id)));
+    const scheduleStatements:ReturnType<typeof db.prepare>[]=[];
+    for(const employee of usersForGlobalSchedule){
+      if(customScheduleIds.has(String(employee.id)))continue;
+      const history=await db.prepare('SELECT id FROM employee_work_schedule_history WHERE user_id=? ORDER BY effective_from ASC LIMIT 1').bind(employee.id).first();
+      if(!history&&oldSchedule){
+        scheduleStatements.push(db.prepare(`INSERT OR IGNORE INTO employee_work_schedule_history(id,user_id,effective_from,weekly_holidays_json,work_start_time,work_end_time,grace_period_minutes,scheduled_duration_minutes,half_day_hours,updated_by,updated_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
+          .bind('sch_base_'+employee.id,employee.id,'1970-01-01',oldSchedule.weekly_holidays,oldSchedule.work_start_time,oldSchedule.work_end_time,oldSchedule.grace_period_minutes,oldSchedule.scheduled_duration_minutes,oldSchedule.half_day_hours,user.id,settingsNow));
+      }
+      scheduleStatements.push(db.prepare(`INSERT INTO employee_work_schedule_history(id,user_id,effective_from,weekly_holidays_json,work_start_time,work_end_time,grace_period_minutes,scheduled_duration_minutes,half_day_hours,updated_by,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id,effective_from) DO UPDATE SET weekly_holidays_json=excluded.weekly_holidays_json,work_start_time=excluded.work_start_time,
+        work_end_time=excluded.work_end_time,grace_period_minutes=excluded.grace_period_minutes,scheduled_duration_minutes=excluded.scheduled_duration_minutes,
+        half_day_hours=excluded.half_day_hours,updated_by=excluded.updated_by,updated_at=excluded.updated_at`)
+        .bind('sch_global_'+employee.id+'_'+effectiveDate.replace(/-/g,''),employee.id,effectiveDate,weeklyJson,workStartTime,workEndTime,graceMinutes,duration,halfDayHours,user.id,settingsNow));
     }
-
-    const companyName = String(body.company_name || 'Boss Technologies Ltd');
-    const officeName = String(body.office_name || 'Dhaka Headquarters');
-    const officeLatitude = Number(body.office_latitude) || 23.7925;
-    const officeLongitude = Number(body.office_longitude) || 90.4078;
-    const permittedRadius = Number(body.permitted_radius_meters) || 300;
-    const maxGpsAccuracy = Number(body.max_gps_accuracy_meters) || 100;
-    const workStartTime = String(body.work_start_time || '11:00');
-    const workEndTime = String(body.work_end_time || '19:00');
-    const graceMinutes = Number(body.grace_period_minutes) || 15;
-    const weeklyHolidays = Array.isArray(body.weekly_holidays) ? JSON.stringify(body.weekly_holidays) : String(body.weekly_holidays || '["Friday","Saturday"]');
-
-    await db
-      .prepare(`
-        UPDATE office_settings
-        SET company_name = ?, office_name = ?, office_latitude = ?, office_longitude = ?,
-            permitted_radius_meters = ?, max_gps_accuracy_meters = ?, work_start_time = ?,
-            work_end_time = ?, grace_period_minutes = ?, weekly_holidays = ?, updated_at = ?
-        WHERE id = 'default'
-      `)
-      .bind(
-        companyName,
-        officeName,
-        officeLatitude,
-        officeLongitude,
-        permittedRadius,
-        maxGpsAccuracy,
-        workStartTime,
-        workEndTime,
-        graceMinutes,
-        weeklyHolidays,
-        Date.now()
-      )
-      .run();
-
-    await logAudit(db, user, 'UPDATE_OFFICE_SETTINGS', 'settings', 'default', { officeName, permittedRadius, workStartTime, workEndTime }, context.ip);
-
-    return { status: 200, data: { success: true, message: 'Office settings saved.' } };
+    await db.batch([
+      db.prepare(`UPDATE office_settings SET company_name=?,office_name=?,office_latitude=?,office_longitude=?,
+        permitted_radius_meters=?,max_gps_accuracy_meters=?,work_start_time=?,work_end_time=?,scheduled_duration_minutes=?,
+        grace_period_minutes=?,weekly_holidays=?,exclude_weekly_holidays_from_leave=?,exclude_public_holidays_from_leave=?,
+        carry_forward_enabled=?,carry_forward_limit=?,prorate_new_joiners=?,half_day_hours=?,overtime_policy=?,updated_at=? WHERE id='default'`)
+        .bind(companyName,officeName,officeLatitude,officeLongitude,permittedRadius,maxGpsAccuracy,workStartTime,workEndTime,duration,
+          graceMinutes,weeklyJson,excludeWeekly,excludePublic,carryForward,carryLimit,prorate,halfDayHours,overtimePolicy,settingsNow),
+      ...scheduleStatements,
+    ]);
+    await logAudit(db,user,'UPDATE_OFFICE_SETTINGS','settings','default',{officeName,permittedRadius,workStartTime,workEndTime,graceMinutes,weekly,excludeWeekly,excludePublic,carryForward,carryLimit,prorate,halfDayHours,overtimePolicy},context.ip);
+    return {status:200,data:{success:true,message:'Office and leave policies saved.'}};
   }
 
   if (urlPath === '/api/holidays' && normalizedMethod === 'GET') {
@@ -1829,6 +2405,7 @@ export async function handleApiRequest(
     const date = String(body.start_date || body.date || '').trim();
     const endDate = String(body.end_date || date).trim();
     const desc = body.description ? String(body.description).trim() : null;
+    const isFullDay = body.is_full_day === false || Number(body.is_full_day) === 0 ? 0 : 1;
 
     if (!name || !date) {
       return { status: 400, data: { error: 'Holiday name and date are required.' } };
@@ -1842,11 +2419,11 @@ export async function handleApiRequest(
       return { status: 400, data: { error: 'Enter a valid holiday date range with the end date on or after the start date.' } };
     }
 
-    const holId = 'hol_' + Math.random().toString(36).substring(2, 11);
-    await db
-      .prepare(`INSERT INTO holidays (id, name, date, end_date, is_full_day, applicable_office, description, created_at) VALUES (?, ?, ?, ?, 1, 'all', ?, ?)`)
-      .bind(holId, name, date, endDate, desc, Date.now())
-      .run();
+    const conflict=await db.prepare(`SELECT id,name FROM holidays WHERE date<=? AND COALESCE(end_date,date)>=? LIMIT 1`).bind(endDate,date).first<{id:string;name:string}>();
+    if(conflict)return {status:409,data:{error:`This date range overlaps the existing holiday “${conflict.name}”. Edit the existing holiday instead.`}};
+    const holId = 'hol_' + crypto.randomUUID();
+    await db.prepare(`INSERT INTO holidays (id,name,date,end_date,is_full_day,applicable_office,description,created_at) VALUES(?,?,?,?,?,'all',?,?)`)
+      .bind(holId,name,date,endDate,isFullDay,desc,Date.now()).run();
 
     await logAudit(db, user, 'ADD_HOLIDAY', 'holiday', holId, { name, date, end_date: endDate }, context.ip);
 
@@ -1856,12 +2433,19 @@ export async function handleApiRequest(
   if (urlPath.startsWith('/api/holidays/') && normalizedMethod === 'PUT') {
     if (user.role !== 'super_admin' && user.role !== 'hr_admin') return {status:403,data:{error:'Admin access required.'}};
     const id=urlPath.slice('/api/holidays/'.length);
-    const existing=await db.prepare('SELECT id FROM holidays WHERE id=?').bind(id).first();
+    const existing=await db.prepare('SELECT id,date,end_date,is_full_day FROM holidays WHERE id=?').bind(id).first<{id:string;date:string;end_date?:string|null;is_full_day:number}>();
     if(!existing)return {status:404,data:{error:'Holiday not found.'}};
     const name=String(body.name||'').trim().slice(0,140),date=String(body.start_date||'').trim(),end=String(body.end_date||date).trim(),description=String(body.description||'').trim().slice(0,500);
-    const valid=(v:string)=>/^\d{4}-\d{2}-\d{2}$/.test(v)&&!Number.isNaN(Date.parse(v+'T00:00:00Z'))&&new Date(v+'T00:00:00Z').toISOString().slice(0,10)===v;
-    if(!name||!valid(date)||!valid(end)||end<date)return {status:400,data:{error:'Provide a name and a valid inclusive start/end date range.'}};
-    await db.prepare('UPDATE holidays SET name=?,date=?,end_date=?,description=? WHERE id=?').bind(name,date,end,description,id).run();
+    const isFullDay=body.is_full_day===false||Number(body.is_full_day)===0?0:1;
+    if(!name||!isValidDateString(date)||!isValidDateString(end)||end<date)return {status:400,data:{error:'Provide a name and a valid inclusive start/end date range.'}};
+    const existingEnd=String(existing.end_date||existing.date);
+    if(existingEnd<=todayDateStr||String(existing.date)<=todayDateStr){
+      if(date!==String(existing.date)||end!==existingEnd||isFullDay!==Number(existing.is_full_day))
+        return {status:409,data:{error:'Past holiday dates and full/half-day classification are historical records and cannot be changed. You may update the name or description only.'}};
+    }else if(date<todayDateStr)return {status:400,data:{error:'A future holiday cannot be moved into the past. Add a separately audited historical holiday if required.'}};
+    const conflict=await db.prepare('SELECT id,name FROM holidays WHERE id<>? AND date<=? AND COALESCE(end_date,date)>=? LIMIT 1').bind(id,end,date).first<{id:string;name:string}>();
+    if(conflict)return {status:409,data:{error:`This date range overlaps “${conflict.name}”.`}};
+    await db.prepare('UPDATE holidays SET name=?,date=?,end_date=?,description=?,is_full_day=? WHERE id=?').bind(name,date,end,description,isFullDay,id).run();
     await logAudit(db,user,'EDIT_HOLIDAY','holiday',id,{name,date,end},context.ip);
     return {status:200,data:{success:true}};
   }
@@ -1871,6 +2455,10 @@ export async function handleApiRequest(
     }
 
     const holId = urlPath.replace('/api/holidays/', '');
+    const holiday=await db.prepare('SELECT date,end_date FROM holidays WHERE id=?').bind(holId).first<{date:string;end_date?:string|null}>();
+    if(!holiday)return {status:404,data:{error:'Holiday not found.'}};
+    if(String(holiday.end_date||holiday.date)<=todayDateStr||String(holiday.date)<=todayDateStr)
+      return {status:409,data:{error:'Past holidays are retained as historical records and cannot be deleted.'}};
     await db.prepare('DELETE FROM holidays WHERE id = ?').bind(holId).run();
 
     await logAudit(db, user, 'DELETE_HOLIDAY', 'holiday', holId, {}, context.ip);
@@ -1906,11 +2494,15 @@ export async function handleApiRequest(
       const target = await db.prepare('SELECT team FROM users WHERE id=?').bind(query.userId).first<{team:string}>();
       if (!target || target.team !== user.team) return {status:403,data:{error:'Reports are limited to your own team.'}};
     }
+    if ((query.startDate && !isValidDateString(query.startDate)) || (query.endDate && !isValidDateString(query.endDate)) ||
+      (query.startDate && query.endDate && query.startDate > query.endDate))
+      return {status:400,data:{error:'Select a valid report date range.'}};
     const filters = {
       startDate: query.startDate,
       endDate: query.endDate,
       team: user.role === 'team_manager' ? user.team : user.role === 'employee' ? undefined : query.team,
       userId: user.role === 'employee' ? user.id : query.userId,
+      status: ['present','late','half_day','missing_out'].includes(query.status||'') ? query.status : undefined,
     };
 
     const binaryBuffer = await generateBossExcelWorkbook(db, filters);

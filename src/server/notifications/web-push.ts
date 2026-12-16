@@ -8,7 +8,7 @@ const b64decode = (s:string):Uint8Array => Uint8Array.from(atob(s.replace(/-/g,'
 const b64url = (bytes:Uint8Array):string => btoa(String.fromCharCode(...bytes)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
 const concat = (...parts:Uint8Array[]):Uint8Array => {const out=new Uint8Array(parts.reduce((x,p)=>x+p.length,0));let i=0;for(const p of parts){out.set(p,i);i+=p.length;}return out;};
 const raw = (a:Uint8Array):BufferSource => a as unknown as BufferSource;
-const hmac = async (key:Uint8Array,msg:Uint8Array):Promise<Uint8Array> => new Uint8Array(await crypto.subtle.sign('HMAC',await crypto.subtle.importKey('raw',raw(key),{name:'HMAC',hash:'SHA-256'},false,['sign']),raw(msg)));
+const hmac = async (key:Uint8Array,msg:Uint8Array):Promise<Uint8Array<ArrayBuffer>> => new Uint8Array(await crypto.subtle.sign('HMAC',await crypto.subtle.importKey('raw',raw(key),{name:'HMAC',hash:'SHA-256'},false,['sign']),raw(msg)));
 const hkdf = async (salt:Uint8Array,ikm:Uint8Array,info:Uint8Array,length:number):Promise<Uint8Array> => {
   const prk=await hmac(salt,ikm);const result:Uint8Array[]=[];let previous=new Uint8Array();let n=0;
   while (concat(...result).length<length) {previous=await hmac(prk,concat(previous,info,new Uint8Array([++n])));result.push(previous);}

@@ -11,3 +11,13 @@ coverage/
 /data/*.sqlite
 
 .wrangler/
+# Local secrets and development bindings
+.dev.vars
+.dev.vars.*
+
+# Local SQLite databases and transient journal files
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite-wal
+*.sqlite-shm

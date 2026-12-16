@@ -1,7 +1,9 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { apiRequest } from '../../api/client';
+import { PasswordInput } from '../auth/PasswordInput';
 import { User, UserRole } from '../../types';
+import { EmployeeLeaveManager } from './EmployeeLeaveManager';
 import {
   Users,
   UserPlus,
@@ -17,6 +19,7 @@ import {
   X,
   AlertTriangle,
   Trash2,
+  CalendarDays,
 } from 'lucide-react';
 
 export const EmployeesView: React.FC = () => {
@@ -35,6 +38,7 @@ export const EmployeesView: React.FC = () => {
   const [editingEmployee, setEditingEmployee] = useState<User | null>(null);
   const [resetPwdEmployee, setResetPwdEmployee] = useState<User | null>(null);
   const [deletingEmployee, setDeletingEmployee] = useState<User | null>(null);
+  const [managingLeaveEmployee, setManagingLeaveEmployee] = useState<User | null>(null);
   const [deleteConfirmation, setDeleteConfirmation] = useState('');
   const [deleteAdminPassword, setDeleteAdminPassword] = useState('');
 
@@ -48,6 +52,7 @@ export const EmployeesView: React.FC = () => {
   const [designation, setDesignation] = useState('Staff');
   const [joiningDate, setJoiningDate] = useState(new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date()));
   const [password, setPassword] = useState('');
+  const [managerId, setManagerId] = useState('');
 
   // Reset password field
   const [newPassword, setNewPassword] = useState('');
@@ -100,6 +105,7 @@ export const EmployeesView: React.FC = () => {
           team,
           designation,
           joining_date: joiningDate,
+          manager_id: managerId || null,
           password,
         }),
       });
@@ -112,6 +118,7 @@ export const EmployeesView: React.FC = () => {
         setEmail('');
         setPhone('');
         setPassword('');
+        setManagerId('');
         setFormSuccess('');
       }, 1000);
       await fetchEmployees();
@@ -141,6 +148,8 @@ export const EmployeesView: React.FC = () => {
           role: editingEmployee.role,
           status: editingEmployee.status,
           joining_date: editingEmployee.joining_date,
+          employment_end_date: editingEmployee.employment_end_date || null,
+          manager_id: editingEmployee.manager_id || null,
         }),
       });
 
@@ -221,7 +230,7 @@ export const EmployeesView: React.FC = () => {
 
         {canManage && (
           <button
-            onClick={() => setShowAddModal(true)}
+            onClick={() => {setShowAddModal(true);setFormError('');setFormSuccess('');setManagerId('');}}
             className="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-teal-600 hover:bg-teal-700 text-white font-bold text-xs shadow-md transition cursor-pointer"
           >
             <UserPlus className="w-4 h-4" />
@@ -255,10 +264,7 @@ export const EmployeesView: React.FC = () => {
               className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 focus:outline-none focus:border-teal-500"
             >
               <option value="">All Departments</option>
-              <option value="Software Engineering">Software Engineering</option>
-              <option value="Product & Design">Product & Design</option>
-              <option value="Human Resources">Human Resources</option>
-              <option value="Executive Leadership">Executive Leadership</option>
+              {[...new Set(employees.map(emp => emp.team).filter(Boolean))].sort((a,b)=>a.localeCompare(b)).map(teamName=><option key={teamName} value={teamName}>{teamName}</option>)}
             </select>
           </div>
 
@@ -360,15 +366,16 @@ export const EmployeesView: React.FC = () => {
                       <td className="py-3.5 px-4 text-right whitespace-nowrap">
                         <div className="flex items-center justify-end gap-1.5">
                           <button
-                            onClick={() => setEditingEmployee(emp)}
+                            onClick={() => {setEditingEmployee(emp);setFormError('');setFormSuccess('');}}
                             className="p-1.5 rounded-lg text-slate-600 hover:bg-slate-100 transition cursor-pointer"
                             title="Edit Details"
                           >
                             <Edit2 className="w-3.5 h-3.5" />
                           </button>
-                          {isSuperAdmin && emp.role === 'employee' && <button onClick={() => { setDeletingEmployee(emp);setDeleteConfirmation('');setDeleteAdminPassword('');setFormError(''); }} className="p-1.5 rounded-lg text-rose-600 hover:bg-rose-50" title="Permanently delete demo employee"><Trash2 className="w-3.5 h-3.5"/></button>}
+                          {canManage && <button onClick={() => setManagingLeaveEmployee(emp)} className="p-1.5 rounded-lg text-teal-700 hover:bg-teal-50" title="Manage leave and work schedule"><CalendarDays className="w-3.5 h-3.5"/></button>}
+                          {isSuperAdmin && emp.role === 'employee' && <button onClick={() => { setDeletingEmployee(emp);setDeleteConfirmation('');setDeleteAdminPassword('');setFormError(''); }} className="p-1.5 rounded-lg text-rose-600 hover:bg-rose-50" title="Delete employee if no history exists"><Trash2 className="w-3.5 h-3.5"/></button>}
                           <button
-                            onClick={() => setResetPwdEmployee(emp)}
+                            onClick={() => {setResetPwdEmployee(emp);setFormError('');setFormSuccess('');setNewPassword('');}}
                             className="p-1.5 rounded-lg text-slate-600 hover:bg-slate-100 transition cursor-pointer"
                             title="Reset Password"
                           >
@@ -457,6 +464,14 @@ export const EmployeesView: React.FC = () => {
                 </div>
               </div>
 
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Reporting Manager (Optional)</label>
+                <select value={managerId} onChange={e=>setManagerId(e.target.value)} className="w-full px-3 py-2 rounded-xl border border-slate-200 focus:outline-none focus:border-teal-500">
+                  <option value="">No manager assigned</option>
+                  {employees.filter(emp=>['team_manager','hr_admin','super_admin'].includes(emp.role)&&emp.status==='active').map(emp=><option key={emp.id} value={emp.id}>{emp.name} · {emp.employee_id}</option>)}
+                </select>
+              </div>
+
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">Email (Optional)</label>
@@ -506,14 +521,14 @@ export const EmployeesView: React.FC = () => {
 
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">Initial Password</label>
-                <input
-                  type="text"
+                <PasswordInput
                   required
+                  autoComplete="new-password"
                   value={password}
                   minLength={12}
-                  required
                   onChange={e => setPassword(e.target.value)}
                   className="w-full px-3 py-2 rounded-xl border border-slate-200 focus:outline-none focus:border-teal-500 font-mono"
+                  showLabel="initial employee password"
                 />
               </div>
 
@@ -541,7 +556,7 @@ export const EmployeesView: React.FC = () => {
       {/* Edit Employee Modal */}
       {editingEmployee && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4">
-          <div className="w-full max-w-md rounded-3xl bg-white p-6 shadow-2xl border border-slate-100">
+          <div className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-3xl bg-white p-6 shadow-2xl border border-slate-100">
             <div className="flex items-center justify-between pb-3 border-b border-slate-100 mb-4">
               <h3 className="text-base font-bold text-slate-900">
                 Edit {editingEmployee.name} ({editingEmployee.employee_id})
@@ -599,6 +614,15 @@ export const EmployeesView: React.FC = () => {
               </div>
 
               <div className="grid grid-cols-2 gap-3">
+                <div><label className="block font-semibold text-slate-700 mb-1">Email</label><input type="email" value={editingEmployee.email || ''} onChange={e=>setEditingEmployee({...editingEmployee,email:e.target.value})} className="w-full px-3 py-2 rounded-xl border border-slate-200"/></div>
+                <div><label className="block font-semibold text-slate-700 mb-1">Phone</label><input type="tel" value={editingEmployee.phone || ''} onChange={e=>setEditingEmployee({...editingEmployee,phone:e.target.value})} className="w-full px-3 py-2 rounded-xl border border-slate-200"/></div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div><label className="block font-semibold text-slate-700 mb-1">Joining Date</label><input type="date" required value={editingEmployee.joining_date} onChange={e=>setEditingEmployee({...editingEmployee,joining_date:e.target.value})} className="w-full px-3 py-2 rounded-xl border border-slate-200"/></div>
+                <div><label className="block font-semibold text-slate-700 mb-1">Employment End Date</label><input type="date" min={editingEmployee.joining_date} value={editingEmployee.employment_end_date || ''} onChange={e=>setEditingEmployee({...editingEmployee,employment_end_date:e.target.value||null})} className="w-full px-3 py-2 rounded-xl border border-slate-200"/><span className="text-[10px] text-slate-400">Leave blank for ongoing employment.</span></div>
+              </div>
+              <div><label className="block font-semibold text-slate-700 mb-1">Reporting Manager</label><select value={editingEmployee.manager_id || ''} onChange={e=>setEditingEmployee({...editingEmployee,manager_id:e.target.value||null})} className="w-full px-3 py-2 rounded-xl border border-slate-200"><option value="">No manager assigned</option>{employees.filter(emp=>emp.id!==editingEmployee.id&&['team_manager','hr_admin','super_admin'].includes(emp.role)&&emp.status==='active').map(emp=><option key={emp.id} value={emp.id}>{emp.name} · {emp.employee_id}</option>)}</select></div>
+              <div className="grid grid-cols-2 gap-3">
                 {isSuperAdmin && (
                   <div>
                     <label className="block font-semibold text-slate-700 mb-1">Role</label>
@@ -650,9 +674,9 @@ export const EmployeesView: React.FC = () => {
 
       {deletingEmployee && <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/70 p-4">
         <form onSubmit={handleDeleteEmployee} className="w-full max-w-md rounded-3xl bg-white p-6 space-y-3">
-          <h3 className="font-bold text-rose-700 flex gap-2 items-center"><Trash2 className="w-5 h-5"/> Permanently delete employee?</h3>
+          <h3 className="font-bold text-rose-700 flex gap-2 items-center"><Trash2 className="w-5 h-5"/> Delete employee permanently?</h3>
           <p className="text-sm text-slate-700">{deletingEmployee.name} ({deletingEmployee.employee_id})</p>
-          <p className="text-xs text-slate-600">Allowed for ordinary employees only when there are no attendance, leave, remote-work, correction or dependent business records. Otherwise use Inactive. This action cannot be undone.</p>
+          <p className="text-xs text-slate-600">Permanent deletion is allowed only when no attendance, leave, CRM, Campus Hub, notification or audit history exists. Otherwise deactivate the employee to preserve records. This action cannot be undone.</p>
           {formError && <p role="alert" className="bg-rose-50 text-rose-700 text-xs p-2 rounded-lg">{formError}</p>}
           <label className="text-xs font-semibold">Type {deletingEmployee.employee_id} to confirm<input value={deleteConfirmation} onChange={e=>setDeleteConfirmation(e.target.value.toUpperCase())} className="block mt-1 w-full rounded-xl border border-slate-300 p-2.5 font-mono" /></label>
           <label className="text-xs font-semibold">Your Super Admin password<input type="password" autoComplete="current-password" required value={deleteAdminPassword} onChange={e=>setDeleteAdminPassword(e.target.value)} className="block mt-1 w-full rounded-xl border border-slate-300 p-2.5" /></label>
@@ -660,10 +684,12 @@ export const EmployeesView: React.FC = () => {
         </form>
       </div>}
 
+      {managingLeaveEmployee && <EmployeeLeaveManager employee={managingLeaveEmployee} onClose={()=>setManagingLeaveEmployee(null)} onSaved={fetchEmployees}/>}
+
       {/* Password Reset Modal */}
       {resetPwdEmployee && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4">
-          <div className="w-full max-w-sm rounded-3xl bg-white p-6 shadow-2xl border border-slate-100">
+          <div className="w-full max-w-sm max-h-[90vh] overflow-y-auto rounded-3xl bg-white p-6 shadow-2xl border border-slate-100">
             <h3 className="text-base font-bold text-slate-900 mb-1">
               Reset Password for {resetPwdEmployee.name}
             </h3>
@@ -671,6 +697,7 @@ export const EmployeesView: React.FC = () => {
               Employee ID: {resetPwdEmployee.employee_id}
             </p>
 
+            {formError && <div role="alert" className="mb-3 p-3 rounded-xl bg-rose-50 text-rose-700 text-xs">{formError}</div>}
             {formSuccess && (
               <div className="mb-3 p-3 rounded-xl bg-emerald-50 text-emerald-700 text-xs font-medium">
                 {formSuccess}
@@ -682,21 +709,21 @@ export const EmployeesView: React.FC = () => {
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   New Password
                 </label>
-                <input
-                  type="text"
+                <PasswordInput
+                  autoComplete="new-password"
                   required
                   value={newPassword}
                   minLength={12}
-                  required
                   onChange={e => setNewPassword(e.target.value)}
                   className="w-full px-3 py-2 text-xs font-mono rounded-xl border border-slate-200 focus:outline-none focus:border-teal-500"
+                  showLabel="new employee password"
                 />
               </div>
 
               <div className="flex items-center justify-end gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setResetPwdEmployee(null)}
+                  onClick={() => {setResetPwdEmployee(null);setFormError('');setFormSuccess('');}}
                   className="px-3 py-2 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100 cursor-pointer"
                 >
                   Cancel

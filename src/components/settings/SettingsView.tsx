@@ -33,6 +33,14 @@ export const SettingsView: React.FC = () => {
   const [workEndTime, setWorkEndTime] = useState('19:00');
   const [gracePeriod, setGracePeriod] = useState(15);
   const [weeklyHolidays, setWeeklyHolidays] = useState<string[]>(['Friday', 'Saturday']);
+  const [excludeWeeklyLeave, setExcludeWeeklyLeave] = useState(true);
+  const [excludePublicLeave, setExcludePublicLeave] = useState(true);
+  const [carryForwardEnabled, setCarryForwardEnabled] = useState(false);
+  const [carryForwardLimit, setCarryForwardLimit] = useState(0);
+  const [prorateNewJoiners, setProrateNewJoiners] = useState(true);
+  const [halfDayHours, setHalfDayHours] = useState(4);
+  const [overtimePolicy,setOvertimePolicy]=useState<'approval_required'|'auto_approve'>('approval_required');
+  const [newHolFullDay, setNewHolFullDay] = useState(true);
 
   // Holidays
   const [holidays, setHolidays] = useState<Holiday[]>([]);
@@ -61,6 +69,13 @@ export const SettingsView: React.FC = () => {
         setWorkStartTime(sRes.settings.work_start_time);
         setWorkEndTime(sRes.settings.work_end_time);
         setGracePeriod(sRes.settings.grace_period_minutes);
+        setExcludeWeeklyLeave(Number(sRes.settings.exclude_weekly_holidays_from_leave ?? 1) === 1);
+        setExcludePublicLeave(Number(sRes.settings.exclude_public_holidays_from_leave ?? 1) === 1);
+        setCarryForwardEnabled(Number(sRes.settings.carry_forward_enabled ?? 0) === 1);
+        setCarryForwardLimit(Number(sRes.settings.carry_forward_limit ?? 0));
+        setProrateNewJoiners(Number(sRes.settings.prorate_new_joiners ?? 1) === 1);
+        setHalfDayHours(Number(sRes.settings.half_day_hours ?? 4));
+        setOvertimePolicy(sRes.settings.overtime_policy==='auto_approve'?'auto_approve':'approval_required');
         try {
           const arr = JSON.parse(sRes.settings.weekly_holidays);
           if (Array.isArray(arr)) setWeeklyHolidays(arr);
@@ -71,7 +86,7 @@ export const SettingsView: React.FC = () => {
 
       setHolidays(hRes.holidays || []);
     } catch (err) {
-      console.error('Failed to load settings:', err);
+      setStatusMsg({type:'error',text:err instanceof Error?err.message:'Failed to load settings.'});
     } finally {
       setLoading(false);
     }
@@ -100,6 +115,13 @@ export const SettingsView: React.FC = () => {
           work_end_time: workEndTime,
           grace_period_minutes: gracePeriod,
           weekly_holidays: weeklyHolidays,
+          exclude_weekly_holidays_from_leave: excludeWeeklyLeave,
+          exclude_public_holidays_from_leave: excludePublicLeave,
+          carry_forward_enabled: carryForwardEnabled,
+          carry_forward_limit: carryForwardLimit,
+          prorate_new_joiners: prorateNewJoiners,
+          half_day_hours: halfDayHours,
+          overtime_policy: overtimePolicy,
         }),
       });
 
@@ -134,15 +156,17 @@ export const SettingsView: React.FC = () => {
           start_date: newHolStartDate,
           end_date: newHolEndDate || newHolStartDate,
           description: newHolDesc,
+          is_full_day: newHolFullDay,
         }),
       });
       setNewHolName('');
       setNewHolStartDate('');
       setNewHolEndDate('');
       setNewHolDesc('');
+      setNewHolFullDay(true);
       await fetchSettingsAndHolidays();
     } catch (err) {
-      console.error('Failed to add holiday:', err);
+      setStatusMsg({type:'error',text:err instanceof Error?err.message:'Failed to add holiday.'});
     } finally {
       setAddingHol(false);
     }
@@ -394,6 +418,17 @@ export const SettingsView: React.FC = () => {
               );
             })}
           </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-100">
+            <label className="flex items-start gap-2 text-xs text-slate-700"><input type="checkbox" checked={excludeWeeklyLeave} onChange={e=>setExcludeWeeklyLeave(e.target.checked)} className="mt-0.5"/><span><strong>Exclude weekly off days from leave deductions</strong><span className="block text-[10px] text-slate-500">Friday/Saturday (or configured days) do not consume leave allowance.</span></span></label>
+            <label className="flex items-start gap-2 text-xs text-slate-700"><input type="checkbox" checked={excludePublicLeave} onChange={e=>setExcludePublicLeave(e.target.checked)} className="mt-0.5"/><span><strong>Exclude full-day company holidays from leave deductions</strong><span className="block text-[10px] text-slate-500">Half-day company holidays remain chargeable for the working half.</span></span></label>
+            <label className="flex items-start gap-2 text-xs text-slate-700"><input type="checkbox" checked={carryForwardEnabled} onChange={e=>setCarryForwardEnabled(e.target.checked)} className="mt-0.5"/><span><strong>Carry forward unused leave</strong><span className="block text-[10px] text-slate-500">Applied when the next leave-year balance is first initialized.</span></span></label>
+            <label className="flex items-start gap-2 text-xs text-slate-700"><input type="checkbox" checked={prorateNewJoiners} onChange={e=>setProrateNewJoiners(e.target.checked)} className="mt-0.5"/><span><strong>Prorate entitlements for employees joining mid-year</strong><span className="block text-[10px] text-slate-500">Only affects a newly initialized balance for that year.</span></span></label>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+            <label className="text-xs font-semibold text-slate-700">Overtime policy<select value={overtimePolicy} onChange={e=>setOvertimePolicy(e.target.value as 'approval_required'|'auto_approve')} className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-200"><option value="approval_required">Manager approval required</option><option value="auto_approve">Automatically approve calculated overtime</option></select><span className="block text-[10px] text-slate-500">Only approved minutes are included as payroll-eligible overtime.</span></label>
+            <label className="text-xs font-semibold text-slate-700">Half-day threshold (hours)<input type="number" min="0.5" max="12" step="0.5" value={halfDayHours} onChange={e=>setHalfDayHours(Number(e.target.value))} className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-200"/></label>
+            <label className="text-xs font-semibold text-slate-700">Carry-forward cap (days)<input type="number" min="0" max="366" step="0.5" value={carryForwardLimit} onChange={e=>setCarryForwardLimit(Number(e.target.value))} disabled={!carryForwardEnabled} className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-200 disabled:opacity-50"/><span className="block text-[10px] text-slate-500">0 means no cap.</span></label>
+          </div>
         </div>
 
         <div className="flex items-center justify-end">
@@ -460,6 +495,7 @@ export const SettingsView: React.FC = () => {
               className="w-full px-3 py-2 rounded-xl border border-slate-200 focus:outline-none focus:border-teal-500 bg-white"
             />
           </div>
+          <label className="flex items-center gap-2 text-[11px] font-semibold text-slate-700 sm:col-span-4"><input type="checkbox" checked={newHolFullDay} onChange={e=>setNewHolFullDay(e.target.checked)}/> Full-day holiday (untick for a half-day holiday)</label>
           <div className="flex items-end">
             <button
               type="submit"
@@ -471,12 +507,12 @@ export const SettingsView: React.FC = () => {
           </div>
         </form>
 
-        {editingHoliday && <form onSubmit={async e=>{e.preventDefault();try{await apiRequest(`/api/holidays/${editingHoliday.id}`,{method:'PUT',body:JSON.stringify({name:editingHoliday.name,start_date:editingHoliday.date,end_date:editingHoliday.end_date||editingHoliday.date,description:editingHoliday.description})});setEditingHoliday(null);await fetchSettingsAndHolidays();}catch(error){window.alert(error instanceof Error?error.message:'Holiday edit failed');}}} className="rounded-xl border border-teal-200 bg-teal-50 p-4 space-y-3 text-xs">
+        {editingHoliday && <form onSubmit={async e=>{e.preventDefault();try{await apiRequest(`/api/holidays/${editingHoliday.id}`,{method:'PUT',body:JSON.stringify({name:editingHoliday.name,start_date:editingHoliday.date,end_date:editingHoliday.end_date||editingHoliday.date,description:editingHoliday.description,is_full_day:editingHoliday.is_full_day})});setEditingHoliday(null);await fetchSettingsAndHolidays();}catch(error){window.alert(error instanceof Error?error.message:'Holiday edit failed');}}} className="rounded-xl border border-teal-200 bg-teal-50 p-4 space-y-3 text-xs">
           <h3 className="font-bold text-teal-900">Edit holiday range</h3><div className="grid sm:grid-cols-2 gap-3">
           <label className="font-semibold">Holiday name<input className="w-full px-3 py-2 rounded-lg bg-white border" required value={editingHoliday.name} onChange={e=>setEditingHoliday({...editingHoliday,name:e.target.value})}/></label>
           <label className="font-semibold">Start date<input type="date" className="w-full px-3 py-2 rounded-lg bg-white border" required value={editingHoliday.date} onChange={e=>setEditingHoliday({...editingHoliday,date:e.target.value})}/></label>
           <label className="font-semibold">End date<input type="date" className="w-full px-3 py-2 rounded-lg bg-white border" min={editingHoliday.date} value={editingHoliday.end_date||''} onChange={e=>setEditingHoliday({...editingHoliday,end_date:e.target.value})}/></label>
-          <label className="font-semibold">Description<input className="w-full px-3 py-2 rounded-lg bg-white border" value={editingHoliday.description||''} onChange={e=>setEditingHoliday({...editingHoliday,description:e.target.value})}/></label></div>
+          <label className="font-semibold">Description<input className="w-full px-3 py-2 rounded-lg bg-white border" value={editingHoliday.description||''} onChange={e=>setEditingHoliday({...editingHoliday,description:e.target.value})}/></label><label className="font-semibold flex items-center gap-2"><input type="checkbox" checked={Number(editingHoliday.is_full_day??1)===1} onChange={e=>setEditingHoliday({...editingHoliday,is_full_day:e.target.checked?1:0})}/> Full-day holiday</label></div>
           <button className="bg-teal-700 text-white rounded-lg px-4 py-2 font-semibold">Save holiday</button> <button type="button" className="underline" onClick={()=>setEditingHoliday(null)}>Cancel</button>
         </form>}
         {/* Holidays List */}
@@ -488,7 +524,7 @@ export const SettingsView: React.FC = () => {
                 <span className="text-slate-400 font-mono text-[11px] ml-2">
                   ({h.date}{h.end_date && h.end_date !== h.date ? ` to ${h.end_date}` : ''})
                 </span>
-                {h.description && <span className="text-slate-500 text-[11px] ml-2">• {h.description}</span>}
+                <span className="text-slate-400 text-[10px] ml-2">{Number(h.is_full_day??1)===1?'Full day':'Half day'}</span>{h.description && <span className="text-slate-500 text-[11px] ml-2">• {h.description}</span>}
               </div>
               <div className="flex gap-2"><button type="button" onClick={()=>setEditingHoliday({...h})} className="text-teal-700 underline px-2">Edit</button><button
                 onClick={() => handleDeleteHoliday(h.id)}

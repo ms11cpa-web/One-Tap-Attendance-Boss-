@@ -38,6 +38,8 @@ interface DashboardData {
   company?: {
     totalEmployees: number;
     presentToday: number;
+    halfDayToday: number;
+    attendanceRate: number;
     officeAttendees: number;
     remoteAttendees: number;
     lateArrivals: number;
@@ -164,7 +166,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <div className="text-2xl font-black text-emerald-600">{company.presentToday}</div>
               <p className="text-[10px] text-emerald-700/80 mt-1">
                 {company.totalEmployees > 0
-                  ? `${Math.round((company.presentToday / company.totalEmployees) * 100)}% attendance rate`
+                  ? `${company.attendanceRate}% scheduled-day attendance rate`
                   : '0%'}
               </p>
             </div>
@@ -176,7 +178,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <Building className="w-4 h-4 text-teal-600" />
               </div>
               <div className="text-2xl font-black text-slate-900">{company.officeAttendees}</div>
-              <p className="text-[10px] text-teal-600 font-medium mt-1">GPS Verified Geofence</p>
+              <p className="text-[10px] text-teal-600 font-medium mt-1">Office check-ins recorded</p>
             </div>
 
             {/* Remote Attendees */}
@@ -196,7 +198,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <Palmtree className="w-4 h-4 text-purple-600" />
               </div>
               <div className="text-2xl font-black text-slate-900">{company.onLeave}</div>
-              <p className="text-[10px] text-purple-600 font-medium mt-1">Approved leave records</p>
+              <p className="text-[10px] text-purple-600 font-medium mt-1">Full-day approved leave</p>
+            </div>
+
+            {/* Half Day */}
+            <div className="bg-white p-4 rounded-2xl border border-violet-100 shadow-xs">
+              <div className="flex items-center justify-between text-violet-700 mb-2">
+                <span className="text-[11px] font-semibold">Half-Day</span>
+                <Clock className="w-4 h-4 text-violet-600" />
+              </div>
+              <div className="text-2xl font-black text-violet-600">{company.halfDayToday}</div>
+              <p className="text-[10px] text-violet-700/80 mt-1">Partial attendance or leave</p>
             </div>
 
             {/* Absent Today */}
@@ -216,7 +228,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <Clock className="w-4 h-4 text-amber-600" />
               </div>
               <div className="text-2xl font-black text-amber-600">{company.lateArrivals}</div>
-              <p className="text-[10px] text-amber-700/80 mt-1">Arrived past 11:15 AM</p>
+              <p className="text-[10px] text-amber-700/80 mt-1">After scheduled start + grace</p>
             </div>
 
             {/* Missing Checkouts */}

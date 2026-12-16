@@ -28,8 +28,9 @@ export const AttendanceHistoryView: React.FC = () => {
   const [selectedTeam, setSelectedTeam] = useState('');
   const [selectedStatus, setSelectedStatus] = useState('');
   const [searchEmp, setSearchEmp] = useState('');
+  const [teams,setTeams]=useState<string[]>([]);
 
-  const isAdminOrManager = user?.role !== 'employee';
+  const isAdminOrManager = Boolean(user && user.role !== 'employee');
 
   const fetchRecords = useCallback(async () => {
     setLoading(true);
@@ -54,6 +55,13 @@ export const AttendanceHistoryView: React.FC = () => {
   useEffect(() => {
     fetchRecords();
   }, [fetchRecords]);
+
+  useEffect(()=>{
+    if(!isAdminOrManager||!user)return;
+    apiRequest<{employees:Array<{team?:string}>}>('/api/employees').then(result=>{
+      setTeams([...new Set((result.employees||[]).map(item=>String(item.team||'').trim()).filter(Boolean))].sort((a,b)=>a.localeCompare(b)));
+    }).catch(error=>console.error('Failed to load departments:',error));
+  },[isAdminOrManager,user]);
 
   const handleExportExcel = async () => {
     setExporting(true);
@@ -144,10 +152,7 @@ export const AttendanceHistoryView: React.FC = () => {
                 className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 focus:outline-none focus:border-teal-500"
               >
                 <option value="">All Teams</option>
-                <option value="Software Engineering">Software Engineering</option>
-                <option value="Product & Design">Product & Design</option>
-                <option value="Human Resources">Human Resources</option>
-                <option value="Executive Leadership">Executive Leadership</option>
+                {teams.map(team=><option key={team} value={team}>{team}</option>)}
               </select>
             </div>
           )}

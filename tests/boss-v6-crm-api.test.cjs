@@ -14,7 +14,7 @@ const source=productionSource.replace(lazyXlsxImport,"await Promise.resolve(requ
 let js;
 try { js=require('esbuild').transformSync(source,{loader:'ts',format:'cjs',target:'es2022'}).code; }
 catch { const ts=require('typescript');js=ts.transpileModule(source,{fileName:'router.ts',compilerOptions:{target:9,module:1}}).outputText; }
-const people={admin:{id:'u1',employee_id:'ADMIN',name:'Admin',role:'super_admin',status:'active',team:'Management'},manager:{id:'u2',employee_id:'TL1',name:'Team Lead',role:'team_manager',status:'active',team:'Marketing'},employee:{id:'u3',employee_id:'EMP3',name:'Employee',role:'employee',status:'active',team:'Marketing'}};
+const people={admin:{id:'u1',employee_id:'ADMIN',name:'Admin',role:'super_admin',status:'active',team:'Management'},manager:{id:'u2',employee_id:'TL1',name:'Team Lead',role:'team_manager',status:'active',team:'Marketing'},employee:{id:'u3',employee_id:'EMP3',name:'Employee',role:'employee',status:'active',team:'Marketing'},reviewer:{id:'u4',employee_id:'HR1',name:'HR Reviewer',role:'hr_admin',status:'active',team:'Management'}};
 const mod={exports:{}};
 const secure=(s)=>'H:'+s;
 let lastWorkbook=null;
@@ -30,7 +30,7 @@ const fakeRequire=(x)=>{
 vm.runInNewContext(js,{module:mod,exports:mod.exports,require:fakeRequire,console,crypto:globalThis.crypto,Date,URL,TextEncoder});
 const handle=mod.exports.handleCrmRequest;
 function database(){const sqlite=new DatabaseSync(':memory:');sqlite.exec('PRAGMA foreign_keys=ON;');
- for(let n=1;n<=9;n++){let f=fs.readdirSync(path.join(root,'migrations')).find(x=>x.startsWith('000'+n+'_'));sqlite.exec(fs.readFileSync(path.join(root,'migrations',f),'utf8'));}
+ for(const f of fs.readdirSync(path.join(root,'migrations')).filter(x=>/^\d{4}_.*\.sql$/.test(x)).sort())sqlite.exec(fs.readFileSync(path.join(root,'migrations',f),'utf8'));
  let now=Date.now();for(const u of Object.values(people))sqlite.prepare('INSERT INTO users(id,employee_id,name,role,team,joining_date,password_hash) VALUES(?,?,?,?,?,?,?)').run(u.id,u.employee_id,u.name,u.role,u.team,'2026-01-01','PW:pass');
  sqlite.prepare('INSERT INTO amb_campuses(id,name,created_at) VALUES(?,?,?)').run('campus1','Campus',now);
  sqlite.prepare('INSERT INTO amb_people(id,ambassador_code,name,campus_id,password_hash,must_change_password,joined_at,updated_at) VALUES(?,?,?,?,?,?,?,?)').run('amb1','AGN1','Ambassador','campus1','PW:pass',0,now,now);
@@ -40,11 +40,14 @@ function database(){const sqlite=new DatabaseSync(':memory:');sqlite.exec('PRAGM
 const office=(key)=>({officeToken:key});
 const ambassador={ambassadorToken:'ambsession'};
 const post=(db,path,body,ctx)=>handle('POST',path,body,ctx,db);
+const createLead=(db,body,ctx)=>post(db,'/api/crm/leads',{consent_source:'website_form',consent_evidence:'Consent recorded on signed intake form REF-2026',...body},ctx);
 const put=(db,path,body,ctx)=>handle('PUT',path,body,ctx,db);
 const get=(db,path,ctx)=>handle('GET',path,{},ctx,db);
 test('CRM rejects anonymous access, agent onboarding, referral owner approvals and task reviews',async()=>{
  const {db,sqlite}=database();
  assert.equal((await get(db,'/api/crm/state',{})).status,401);
+ const missingConsent=await post(db,'/api/crm/leads',{full_name:'No evidence',phone:'01719999999',consent_confirmed:true},office('employee'));
+ assert.equal(missingConsent.status,400,'Consent confirmation must include source and evidence');
  assert.equal((await post(db,'/api/crm/agents',{agent_code:'COM1',name:'Agent One',initial_password:'long-password-123'},office('admin'))).status,200);
  const login=await post(db,'/api/crm/login',{agent_code:'COM1',password:'long-password-123'},{});assert.equal(login.status,200);
  assert.equal(login.data.must_change_password,true);
@@ -52,38 +55,38 @@ test('CRM rejects anonymous access, agent onboarding, referral owner approvals a
  assert.equal((await get(db,'/api/crm/state',ctx)).status,403);
  assert.equal((await post(db,'/api/crm/change-password',{new_password:'even-longer-password'},ctx)).status,200);
  assert.equal((await get(db,'/api/crm/state',ctx)).status,200);
- const created=await post(db,'/api/crm/leads',{full_name:'Client A',phone:'+8801711111111',preferred_countries:'Canada',consent_confirmed:true},ctx);
+ const created=await createLead(db,{full_name:'Client A',phone:'+8801711111111',preferred_countries:'Canada',consent_confirmed:true},ctx);
  assert.equal(created.status,200,JSON.stringify(created.data));const id=created.data.id;
  assert.equal((await put(db,'/api/crm/leads/update',{id,stage:'Embassy Waiting'},ctx)).status,403);
  assert.equal((await get(db,'/api/crm/state',ctx)).data.leads.length,1);
- assert.equal((await post(db,'/api/crm/leads',{full_name:'Repeat phone',phone:'01711111111',consent_confirmed:true},ctx)).status,409,'Bangladesh local phone and +880 country code must refer to one lead');
+ assert.equal((await createLead(db,{full_name:'Repeat phone',phone:'01711111111',consent_confirmed:true},ctx)).status,409,'Bangladesh local phone and +880 country code must refer to one lead');
  assert.equal((await get(db,'/api/crm/state',office('employee'))).data.leads.length,0);
  const state=await get(db,'/api/crm/state',office('manager'));
  assert.equal(state.data.leads.some(x=>x.id===id),false,'team manager cannot view unassigned referrals from outside own team');
  assert.equal((await put(db,'/api/crm/leads/review',{id,referral_status:'approved'},office('manager'))).status,403);
  assert.equal((await put(db,'/api/crm/leads/review',{id,referral_status:'approved'},office('admin'))).status,200);
  assert.equal((await put(db,'/api/crm/leads/review',{id,referral_status:'approved'},office('admin'))).status,409);
- assert.equal((await put(db,'/api/crm/leads/update',{id,stage:'Offer Letter Received'},office('admin'))).status,200);
+ assert.equal((await put(db,'/api/crm/leads/update',{id,stage:'Application In Progress'},office('admin'))).status,200);
  assert.equal((await put(db,'/api/crm/profiles',{lead_id:id,relationship_status:'active_client'},office('admin'))).status,200);
  assert.equal((await post(db,'/api/crm/followups',{lead_id:id,channel:'call',notes:'Discussed client documents',next_followup_at:'2026-11-18'},office('admin'))).status,200);
  const commState=await get(db,'/api/crm/state',ctx);
- assert.equal(commState.data.leads[0].stage,'Offer Letter Received');assert.equal(commState.data.followups.length,0,'internal followups never returned to external referrer');
+ assert.equal(commState.data.leads[0].stage,'Application In Progress');assert.equal(commState.data.followups.length,0,'internal followups never returned to external referrer');
  const agentId=sqlite.prepare('SELECT id FROM crm_commission_agents').get().id;
  assert.equal((await post(db,'/api/crm/tasks',{agent_id:agentId,title:'Call students'},office('admin'))).status,200);
  const task=sqlite.prepare('SELECT id FROM crm_agent_tasks').get();
  assert.equal((await put(db,'/api/crm/tasks/update',{id:task.id,status:'approved'},office('admin'))).status,409);
- assert.equal((await put(db,'/api/crm/tasks/update',{id:task.id,status:'submitted',agent_note:'Spoke to 3 students'},ctx)).status,200);
+ assert.equal((await put(db,'/api/crm/tasks/update',{id:task.id,status:'submitted',agent_note:'Spoke to 3 students',proof_url:'https://example.org/proof'},ctx)).status,200);
  assert.equal((await put(db,'/api/crm/tasks/update',{id:task.id,status:'approved'},office('admin'))).status,200);
  assert.equal(sqlite.prepare('SELECT count(*) AS n FROM crm_agent_task_history').get().n,2);
  sqlite.close();
 });
 test('ambassador and office employee referral attribution is self-only',async()=>{
  const {db,sqlite}=database();
- const ref=await post(db,'/api/crm/leads',{full_name:'Amb Referral',phone:'01711110001',consent_confirmed:true,referrer_type:'third_party',referrer_display:'Spoofed'},ambassador);
+ const ref=await createLead(db,{full_name:'Amb Referral',phone:'01711110001',consent_confirmed:true,referrer_type:'third_party',referrer_display:'Spoofed'},ambassador);
  assert.equal(ref.status,200,JSON.stringify(ref.data));
  const lead=sqlite.prepare('SELECT referrer_type,referrer_id FROM crm_leads WHERE id=?').get(ref.data.id);
  assert.equal(lead.referrer_type,'ambassador');assert.equal(lead.referrer_id,'amb1');
- const staff=await post(db,'/api/crm/leads',{full_name:'Office Referral',phone:'01711110002',consent_confirmed:true,referrer_type:'commission',referrer_id:'forged'},office('employee'));
+ const staff=await createLead(db,{full_name:'Office Referral',phone:'01711110002',consent_confirmed:true,referrer_type:'commission',referrer_id:'forged'},office('employee'));
  assert.equal(staff.status,200);
  const source=sqlite.prepare('SELECT referrer_type,referrer_id FROM crm_leads WHERE id=?').get(staff.data.id);
  assert.equal(source.referrer_type,'office');assert.equal(source.referrer_id,'u3');
@@ -93,7 +96,7 @@ test('ambassador and office employee referral attribution is self-only',async()=
 test('v7 protects client identity, keeps multiple application outcomes, and paginates office CRM',async()=>{
  const {db,sqlite}=database(), t=Date.now();
  // Employee owns the referral; team lead can review because source employee belongs to same team.
- const lead=await post(db,'/api/crm/leads',{full_name:'Student One',phone:'01791919191',consent_confirmed:true},office('employee'));
+ const lead=await createLead(db,{full_name:'Student One',phone:'01791919191',consent_confirmed:true},office('employee'));
  assert.equal(lead.status,200,JSON.stringify(lead.data));const id=lead.data.id;
  assert.equal((await put(db,'/api/crm/leads/review',{id,referral_status:'approved'},office('manager'))).status,200);
  const p=await get(db,'/api/crm/leads/page',{...office('manager'),query:{filter:'leads',page:'1'}});
@@ -152,10 +155,10 @@ test('v7.1 import, contact permission, and automatic follow-up queue are enforce
  assert.equal(dbrow.next_followup_at,null,'do not call imported students without consent');
  assert.equal((await post(db,'/api/crm/import',{...payload,commit:false},office('admin'))).data.issues.length,1,'same phone never duplicated');
  assert.equal((await post(db,'/api/crm/import',{...payload,commit:true},office('admin'))).status,409,'duplicate batch aborts');
- assert.equal((await put(db,'/api/crm/leads/review',{id:dbrow.id,referral_status:'approved'},office('admin'))).status,200);
+ assert.equal((await put(db,'/api/crm/leads/review',{id:dbrow.id,referral_status:'approved'},office('reviewer'))).status,200);
  assert.equal(sqlite.prepare('SELECT next_followup_at FROM crm_leads WHERE id=?').get(dbrow.id).next_followup_at,null,'approval without consent does not schedule outreach');
  assert.equal((await post(db,'/api/crm/followups',{lead_id:dbrow.id,channel:'call',notes:'Contacted',contact_outcome:'connected'},office('admin'))).status,409);
- assert.equal((await put(db,'/api/crm/leads/consent',{id:dbrow.id,confirmed:true,evidence:'Consent verified from signup form'},office('admin'))).status,200);
+ assert.equal((await put(db,'/api/crm/leads/consent',{id:dbrow.id,confirmed:true,source:'website_form',evidence:'Consent verified from signup form'},office('admin'))).status,200);
  const due=sqlite.prepare('SELECT next_followup_at FROM crm_leads WHERE id=?').get(dbrow.id).next_followup_at;
  assert.ok(/^\d{4}-\d\d-\d\d$/.test(due));
  const before=await get(db,'/api/crm/leads/page',{...office('admin'),query:{filter:'followups',page:'1'}});

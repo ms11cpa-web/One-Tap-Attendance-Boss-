@@ -30,6 +30,7 @@ interface CalendarDay {
     | 'missing_out'
     | 'absent'
     | 'future'
+    | 'pending'
     | 'not_employed';
   title: string;
   attendance?: any;
@@ -45,14 +46,14 @@ interface CalendarResponse {
 
 export const CalendarView: React.FC = () => {
   const { user } = useAuth();
-  const [currentMonthStr, setCurrentMonthStr] = useState<string>('2026-10');
+  const [currentMonthStr, setCurrentMonthStr] = useState<string>(()=>new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Dhaka',year:'numeric',month:'2-digit'}).format(new Date()));
   const [targetUserId, setTargetUserId] = useState<string>('');
   const [employeesList, setEmployeesList] = useState<Array<{ id: string; name: string; employee_id: string }>>([]);
   const [calendarData, setCalendarData] = useState<CalendarResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [selectedDay, setSelectedDay] = useState<CalendarDay | null>(null);
 
-  const isAdminOrManager = user?.role !== 'employee';
+  const isAdminOrManager = Boolean(user && user.role !== 'employee');
 
   // Load employee list for filter if admin
   useEffect(() => {
@@ -127,6 +128,8 @@ export const CalendarView: React.FC = () => {
         return 'bg-orange-500 text-white border-orange-600';
       case 'absent':
         return 'bg-rose-500 text-white border-rose-600';
+      case 'pending':
+        return 'bg-slate-100 text-slate-700 border-slate-300';
       case 'not_employed':
         return 'bg-slate-100 text-slate-400 border-dashed border-slate-300';
       default:
@@ -211,6 +214,10 @@ export const CalendarView: React.FC = () => {
         <div className="flex items-center gap-1.5">
           <span className="w-3 h-3 rounded-md bg-emerald-500" />
           <span>Present</span>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <span className="w-3 h-3 rounded-md bg-slate-300" />
+          <span>Awaiting Punch-in</span>
         </div>
         <div className="flex items-center gap-1.5">
           <span className="w-3 h-3 rounded-md bg-amber-500" />

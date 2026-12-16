@@ -8,7 +8,7 @@ import { ThemeToggle } from '../layout/ThemeToggle';
 import { ArrowLeft, Award, CheckCircle2, GraduationCap, LogOut, Send, ShieldCheck } from 'lucide-react';
 
 type Member = { id:string; ambassador_code:string; name:string; email:string; department:string; campus_name:string; is_lead:number; must_change_password:number };
-type Task = { assignment_id:string; title:string; instructions:string; content_type:string; points:number; due_date:string; campaign_status:string; submission_id:string|null; submission_status:string|null; proof_url:string|null; review_note:string|null; quality_score:number|null; submitted_at:number|null };
+type Task = { assignment_id:string; title:string; instructions:string; content_type:string; points:number; due_date:string; campaign_status:string; submission_id:string|null; submission_status:string|null; proof_url:string|null; notes?:string|null; review_note:string|null; quality_score:number|null; submitted_at:number|null };
 type PersonalPerformance = { month:string;eligible:number;approved:number;score:number|null;rating:string;completion_pct:number;quality_average:number|null;timeliness_pct:number;consistency_pct:number };
 type Recognition = {id:string;title:string;description:string;award_month:string;awarded_at:number};
 type TasksData = { tasks:Task[]; awards?:Recognition[]; today:string; campus_progress:{assigned:number;approved:number}|null; monthly_performance?: PersonalPerformance };

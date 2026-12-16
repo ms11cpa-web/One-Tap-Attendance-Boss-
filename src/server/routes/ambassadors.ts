@@ -94,7 +94,7 @@ export async function handleAmbassadorRequest(
         COUNT(CASE WHEN s.status='approved' AND date(s.submitted_at/1000,'unixepoch','+6 hours') <= c.due_date THEN 1 END) AS on_time
         FROM amb_people p JOIN amb_campuses cp ON cp.id=p.campus_id
         LEFT JOIN amb_assignments a ON a.ambassador_id=p.id LEFT JOIN amb_campaigns c ON c.id=a.campaign_id
-        LEFT JOIN amb_submissions s ON s.assignment_id=a.id GROUP BY p.id ORDER BY points DESC,p.ambassador_code COLLATE NOCASE LIMIT 100`);
+        LEFT JOIN amb_submissions s ON s.assignment_id=a.id WHERE p.status='active' GROUP BY p.id ORDER BY points DESC,p.ambassador_code COLLATE NOCASE LIMIT 100`);
       const awards = await getRows(db, `SELECT w.*,p.ambassador_code,p.name AS ambassador_name FROM amb_recognition_awards w
         JOIN amb_people p ON p.id=w.ambassador_id ORDER BY w.awarded_at DESC LIMIT 500`);
       const managers = superAdmin ? await getRows(db, `SELECT u.id,u.employee_id,u.name FROM amb_program_managers m JOIN users u ON u.id=m.user_id ORDER BY u.name`) : [];
@@ -113,7 +113,7 @@ export async function handleAmbassadorRequest(
       catch { return error(400,'Select a valid YYYY-MM month (2000–2100).'); }
       const members = await getRows<{id:string;ambassador_code:string;name:string;campus_name:string;status:string}>(db,
         `SELECT p.id,p.ambassador_code,p.name,cp.name AS campus_name,p.status
-         FROM amb_people p JOIN amb_campuses cp ON cp.id=p.campus_id ORDER BY p.ambassador_code COLLATE NOCASE,p.id`);
+         FROM amb_people p JOIN amb_campuses cp ON cp.id=p.campus_id WHERE p.status='active' ORDER BY p.ambassador_code COLLATE NOCASE,p.id`);
       const allTasks = window.cutoff >= window.start ? await getRows<EligibleTask & {ambassador_id:string}>(db,
         `SELECT a.ambassador_id,c.due_date,c.points,s.status,s.quality_score,s.submitted_at
          FROM amb_assignments a JOIN amb_campaigns c ON c.id=a.campaign_id
@@ -361,11 +361,15 @@ export async function handleAmbassadorRequest(
         return error(400,'Select a valid correction and provide at least 12 characters explaining why.');
       const prior=await db.prepare("SELECT id,status,quality_score FROM amb_submissions WHERE id=?").bind(id).first<{id:string;status:string;quality_score:number}>();
       if(!prior||prior.status!=='approved')return error(409,'Only approved work can have its rating corrected or approval revoked.');
-      const result=await db.prepare("UPDATE amb_submissions SET status=?,quality_score=?,review_note=?,reviewed_by=?,reviewed_at=? WHERE id=? AND status='approved'")
-        .bind(action==='revoke'?'rejected':'approved',action==='revoke'?null:score,note,staff.id,Date.now(),id).run();
-      if(Number(result.meta?.changes)===0)return error(409,'Review changed. Reload and retry.');
-      await db.prepare('INSERT INTO amb_review_events(id,submission_id,reviewer_id,decision,note,recorded_at) VALUES(?,?,?,?,?,?)')
-        .bind(uid(),id,staff.id,action==='revoke'?'approval_revoked':`rating_corrected_${score}`,note,Date.now()).run();
+      const now=Date.now();
+      const results=await db.batch([
+        db.prepare("UPDATE amb_submissions SET status=?,quality_score=?,review_note=?,reviewed_by=?,reviewed_at=? WHERE id=? AND status='approved'")
+          .bind(action==='revoke'?'rejected':'approved',action==='revoke'?null:score,note,staff.id,now,id),
+        db.prepare(`INSERT INTO amb_review_events(id,submission_id,reviewer_id,decision,note,recorded_at)
+          SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM amb_submissions WHERE id=? AND reviewed_by=? AND reviewed_at=?)`)
+          .bind(uid(),id,staff.id,action==='revoke'?'approval_revoked':`rating_corrected_${score}`,note,now,id,staff.id,now),
+      ]);
+      if(Number(results[0]?.meta?.changes)===0)return error(409,'Review changed. Reload and retry.');
       await logAudit(db,staff,'REVIEW_CORRECTION','amb_submission',id,{previousScore:prior.quality_score,action,newScore:action==='rerate'?score:null,reason:note},ctx.ip);
       return ok({success:true});
     }
@@ -421,11 +425,14 @@ export async function handleAmbassadorRequest(
       if (staff.email && sub.ambassador_email && staff.email.toLowerCase() === sub.ambassador_email.toLowerCase()) return error(403,'You cannot review your own ambassador work.');
       const now=Date.now();
       // Optimistic status guard stops a second reviewer overwriting a prior decision.
-      const result=await db.prepare(`UPDATE amb_submissions SET status=?,reviewed_by=?,reviewed_at=?,review_note=?,quality_score=?
-        WHERE id=? AND status='submitted'`).bind(decision,staff.id,now,note,decision==='approved'?score:null,id).run();
-      if (result.meta && typeof result.meta.changes === 'number' && result.meta.changes === 0) return error(409,'Submission was already reviewed.');
-      await db.prepare('INSERT INTO amb_review_events (id,submission_id,reviewer_id,decision,note,recorded_at) VALUES (?,?,?,?,?,?)')
-        .bind(uid(),id,staff.id,decision,note,now).run();
+      const results=await db.batch([
+        db.prepare(`UPDATE amb_submissions SET status=?,reviewed_by=?,reviewed_at=?,review_note=?,quality_score=?
+          WHERE id=? AND status='submitted'`).bind(decision,staff.id,now,note,decision==='approved'?score:null,id),
+        db.prepare(`INSERT INTO amb_review_events(id,submission_id,reviewer_id,decision,note,recorded_at)
+          SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM amb_submissions WHERE id=? AND status=? AND reviewed_by=? AND reviewed_at=?)`)
+          .bind(uid(),id,staff.id,decision,note,now,id,decision,staff.id,now),
+      ]);
+      if(Number(results[0]?.meta?.changes)===0)return error(409,'Submission was already reviewed.');
       await logAudit(db,staff,'AMBASSADOR_REVIEW','amb_submission',id,{ decision },ctx.ip);
       const owner=await db.prepare('SELECT a.ambassador_id,c.title FROM amb_submissions s JOIN amb_assignments a ON a.id=s.assignment_id JOIN amb_campaigns c ON c.id=a.campaign_id WHERE s.id=?').bind(id).first<{ambassador_id:string;title:string}>();
       if(owner) { try { await queueAmbassadors(db,[owner.ambassador_id],'review',`review:${id}:${decision}`,decision==='approved'?'AGN submission approved':decision==='revision_requested'?'AGN revision requested':'AGN submission reviewed',`${owner.title} · ${decision.replace('_',' ')}`); } catch(e){ console.error('Notification queue failed after review',e); } }

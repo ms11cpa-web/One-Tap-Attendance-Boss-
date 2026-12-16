@@ -47,9 +47,10 @@ test('Super Admin adjustment is atomic with an audit log and zero GPS verificati
   const db={prepare(sql){return {sql,args:[],bind(...args){this.args=args;return this},async first(){return null}}},async batch(stmts){batch=stmts;for(const s of stmts){assert.equal((s.sql.match(/\?/g)||[]).length,s.args.length)}return [{success:true},{success:true}];}};
   const result=await applyManualAttendanceUpdate(db,{targetUserId:'user1',date:'2026-10-28',input:{inTime:'11:00',outTime:null,reason:'Forgot my checkout'},actor:{id:'admin1',name:'Admin'},ip:'127.0.0.1',scheduledStart:'11:00',scheduledEnd:'19:00',graceMinutes:15,scheduledMinutes:480});
   assert.match(result,/att_user1_/);
-  assert.equal(batch.length,2);
+  assert.equal(batch.length,3);
   assert.match(batch[0].sql,/in_verified,out_verified/);
-  assert.match(batch[1].sql,/audit_logs/);
+  assert.match(batch[1].sql,/overtime_requests/);
+  assert.match(batch[2].sql,/audit_logs/);
   assert.equal(batch[0].args.includes('missing_out'),true);
 });
 

@@ -1,3 +1,5 @@
+NOTE: This file describes an earlier, limited patch and is retained for historical reference only. For the current consolidated release, follow README.md and WORKFORCE_HARDENING_RELEASE.md.
+
 # Boss — Always-visible Install Boss button
 
 This update changes **only** `src/components/pwa/PWAInstallButton.tsx`.

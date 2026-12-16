@@ -92,15 +92,15 @@ export async function handleBootstrapRequest(method: string, path: string,
     // Reference data is required for leave management. No demo users or
     // fabricated attendance records are created in production.
     ...[
-      ['cat_annual', 'Annual Leave', 14, 1, '#0d9488'],
-      ['cat_casual', 'Casual Leave', 10, 1, '#2563eb'],
-      ['cat_sick', 'Sick Leave', 10, 1, '#7c3aed'],
-      ['cat_emergency', 'Emergency Leave', 5, 1, '#ea580c'],
-      ['cat_unpaid', 'Unpaid Leave', 0, 0, '#64748b'],
-    ].map(([catId, catName, days, paid, color]) =>
+      ['cat_annual', 'Annual Leave', 14, 1, '#2563eb', 1],
+      ['cat_casual', 'Casual Leave', 10, 1, '#0d9488', 1],
+      ['cat_sick', 'Sick Leave', 10, 1, '#7c3aed', 1],
+      ['cat_emergency', 'Emergency Leave', 5, 1, '#ea580c', 1],
+      ['cat_unpaid', 'Unpaid Leave', 0, 0, '#64748b', 0],
+    ].map(([catId, catName, days, paid, color, requiresBalance]) =>
       env.DB.prepare(`INSERT OR IGNORE INTO leave_categories
-        (id, name, default_days_per_year, paid, color) VALUES (?, ?, ?, ?, ?)`)
-        .bind(catId, catName, days, paid, color)),
+        (id, name, default_days_per_year, paid, color, requires_balance) VALUES (?, ?, ?, ?, ?, ?)`)
+        .bind(catId, catName, days, paid, color, requiresBalance)),
   ]);
   const created = await env.DB.prepare('SELECT id FROM users WHERE id = ?').bind(id).first();
   if (!created) return { status: 409, data: { error: 'Initial setup was already completed by another request.' } };

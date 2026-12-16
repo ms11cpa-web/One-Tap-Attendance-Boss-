@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { apiRequest } from '../../api/client';
-import { LeaveRequest, RemoteRequest, AttendanceCorrection } from '../../types';
+import { LeaveRequest, RemoteRequest, AttendanceCorrection, OvertimeRequest } from '../../types';
 import { formatTime12FromHHMM } from '../../server/utils/time';
 import { SuperAdminAttendanceAdjust } from './SuperAdminAttendanceAdjust';
 import {
@@ -49,7 +49,7 @@ const RequestNotePreview: React.FC<{ text?: string | null; onView: () => void }>
 };
 
 interface RequestsApprovalsViewProps {
-  initialSubTab?: 'leave' | 'remote' | 'corrections';
+  initialSubTab?: 'leave' | 'remote' | 'corrections' | 'overtime';
   onOpenLeaveModal?: () => void;
   onOpenRemoteModal?: () => void;
   onOpenCorrectionModal?: () => void;
@@ -62,21 +62,23 @@ export const RequestsApprovalsView: React.FC<RequestsApprovalsViewProps> = ({
   onOpenCorrectionModal,
 }) => {
   const { user } = useAuth();
-  const [subTab, setSubTab] = useState<'leave' | 'remote' | 'corrections'>(initialSubTab);
+  const [subTab, setSubTab] = useState<'leave' | 'remote' | 'corrections' | 'overtime'>(initialSubTab);
   const [loading, setLoading] = useState(true);
 
   const [leaveRequests, setLeaveRequests] = useState<LeaveRequest[]>([]);
   const [remoteRequests, setRemoteRequests] = useState<RemoteRequest[]>([]);
   const [corrections, setCorrections] = useState<AttendanceCorrection[]>([]);
+  const [overtimeRequests,setOvertimeRequests]=useState<OvertimeRequest[]>([]);
 
   // Action modal
   const [selectedActionItem, setSelectedActionItem] = useState<{
-    type: 'leave' | 'remote' | 'corrections';
+    type: 'leave' | 'remote' | 'corrections' | 'overtime';
     id: string;
     action: 'approved' | 'rejected';
   } | null>(null);
   const [actionReason, setActionReason] = useState('');
   const [actionLoading, setActionLoading] = useState(false);
+  const [actionError, setActionError] = useState('');
   const [selectedNote, setSelectedNote] = useState<RequestNoteDetails | null>(null);
   const [showAdminAdjust, setShowAdminAdjust] = useState(false);
 
@@ -91,19 +93,22 @@ export const RequestsApprovalsView: React.FC<RequestsApprovalsViewProps> = ({
   }, [selectedNote]);
 
 
-  const isAdminOrManager = user?.role !== 'employee';
+  const isAdminOrManager = Boolean(user && user.role !== 'employee');
+  const canReviewCorrections = user?.role === 'super_admin' || user?.role === 'hr_admin';
 
   const fetchAllRequests = useCallback(async () => {
     setLoading(true);
     try {
-      const [lRes, rRes, cRes] = await Promise.all([
+      const [lRes, rRes, cRes, oRes] = await Promise.all([
         apiRequest<{ requests: LeaveRequest[] }>('/api/leaves/requests'),
         apiRequest<{ requests: RemoteRequest[] }>('/api/remote-work'),
         apiRequest<{ corrections: AttendanceCorrection[] }>('/api/corrections'),
+        apiRequest<{ requests: OvertimeRequest[] }>('/api/overtime'),
       ]);
       setLeaveRequests(lRes.requests || []);
       setRemoteRequests(rRes.requests || []);
       setCorrections(cRes.corrections || []);
+      setOvertimeRequests(oRes.requests || []);
     } catch (err) {
       console.error('Failed to load requests:', err);
     } finally {
@@ -117,7 +122,8 @@ export const RequestsApprovalsView: React.FC<RequestsApprovalsViewProps> = ({
 
   const handleExecuteAction = async () => {
     if (!selectedActionItem || actionLoading) return;
-    setActionLoading(true);
+    if(selectedActionItem.action==='rejected'&&!actionReason.trim()){setActionError('A reason is required when rejecting a request.');return;}
+    setActionLoading(true);setActionError('');
 
     try {
       const { type, id, action } = selectedActionItem;
@@ -125,6 +131,7 @@ export const RequestsApprovalsView: React.FC<RequestsApprovalsViewProps> = ({
       if (type === 'leave') endpoint = `/api/leaves/requests/${id}/action`;
       if (type === 'remote') endpoint = `/api/remote-work/${id}/action`;
       if (type === 'corrections') endpoint = `/api/corrections/${id}/action`;
+      if (type === 'overtime') endpoint = `/api/overtime/${id}/action`;
 
       await apiRequest(endpoint, {
         method: 'PUT',
@@ -138,15 +145,27 @@ export const RequestsApprovalsView: React.FC<RequestsApprovalsViewProps> = ({
       setActionReason('');
       await fetchAllRequests();
     } catch (err: unknown) {
-      console.error('Action error:', err);
+      setActionError(err instanceof Error ? err.message : 'The request action failed.');
     } finally {
       setActionLoading(false);
     }
   };
 
+  const handleCancelLeave = async (id:string) => {
+    const request=leaveRequests.find(item=>item.id===id);
+    const approved=request?.status==='approved';
+    const reason=approved?window.prompt('Reason for cancelling this approved leave (minimum 5 characters):')||'':'';
+    if(approved&&reason.trim().length<5)return;
+    if(!window.confirm(approved?'Cancel this approved leave and restore the employee balance?':'Cancel this pending leave request?'))return;
+    setActionError('');
+    try{await apiRequest(`/api/leaves/requests/${id}/cancel`,{method:'PUT',body:JSON.stringify({reason})});await fetchAllRequests();}
+    catch(err){setActionError(err instanceof Error?err.message:'Unable to cancel leave request.');}
+  };
+
   const pendingLeaves = leaveRequests.filter(r => r.status === 'pending').length;
   const pendingRemotes = remoteRequests.filter(r => r.status === 'pending').length;
   const pendingCorrections = corrections.filter(r => r.status === 'pending').length;
+  const pendingOvertime = overtimeRequests.filter(r => r.status === 'pending').length;
 
   return (
     <div className="space-y-6">
@@ -255,8 +274,13 @@ export const RequestsApprovalsView: React.FC<RequestsApprovalsViewProps> = ({
             </span>
           )}
         </button>
+        <button onClick={()=>setSubTab('overtime')} className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${subTab==='overtime'?'bg-white text-slate-900 shadow-xs':'text-slate-600 hover:text-slate-900'}`}>
+          <Clock className="w-4 h-4 text-amber-600"/><span>Overtime</span>
+          {isAdminOrManager&&pendingOvertime>0&&<span className="px-1.5 py-0.2 rounded-full text-[10px] bg-amber-500 text-white">{pendingOvertime}</span>}
+        </button>
       </div>
 
+      {actionError && <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 text-rose-700 p-3 text-xs">{actionError}</div>}
       {/* Main Content Area */}
       <div className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden">
         {loading ? (
@@ -353,33 +377,20 @@ export const RequestsApprovalsView: React.FC<RequestsApprovalsViewProps> = ({
                             <td className="py-3.5 px-4 text-right whitespace-nowrap">
                               {item.status === 'pending' ? (
                                 <div className="flex items-center justify-end gap-1.5">
+                                  {item.user_id===user?.id ? <button onClick={()=>handleCancelLeave(item.id)} className="px-2 py-1.5 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 text-[10px] font-bold">Cancel request</button> : <>
                                   <button
-                                    onClick={() =>
-                                      setSelectedActionItem({
-                                        type: 'leave',
-                                        id: item.id,
-                                        action: 'approved',
-                                      })
-                                    }
+                                    onClick={() => {setActionError('');setActionReason('');setSelectedActionItem({type:'leave',id:item.id,action:'approved'});}}
                                     className="p-1.5 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 transition cursor-pointer"
                                     title="Approve Leave"
-                                  >
-                                    <Check className="w-4 h-4" />
-                                  </button>
+                                  ><Check className="w-4 h-4" /></button>
                                   <button
-                                    onClick={() =>
-                                      setSelectedActionItem({
-                                        type: 'leave',
-                                        id: item.id,
-                                        action: 'rejected',
-                                      })
-                                    }
+                                    onClick={() => {setActionError('');setActionReason('');setSelectedActionItem({type:'leave',id:item.id,action:'rejected'});}}
                                     className="p-1.5 rounded-lg bg-rose-50 text-rose-700 hover:bg-rose-100 transition cursor-pointer"
                                     title="Reject Leave"
-                                  >
-                                    <X className="w-4 h-4" />
-                                  </button>
+                                  ><X className="w-4 h-4" /></button></>}
                                 </div>
+                              ) : item.status==='approved' && (user?.role==='super_admin'||user?.role==='hr_admin') ? (
+                                <button onClick={()=>handleCancelLeave(item.id)} className="px-2 py-1.5 rounded-lg bg-amber-50 text-amber-800 hover:bg-amber-100 text-[10px] font-bold">Cancel approved</button>
                               ) : (
                                 <span className="text-slate-400 text-[11px]">—</span>
                               )}
@@ -463,32 +474,9 @@ export const RequestsApprovalsView: React.FC<RequestsApprovalsViewProps> = ({
                             <td className="py-3.5 px-4 text-right whitespace-nowrap">
                               {item.status === 'pending' ? (
                                 <div className="flex items-center justify-end gap-1.5">
-                                  <button
-                                    onClick={() =>
-                                      setSelectedActionItem({
-                                        type: 'remote',
-                                        id: item.id,
-                                        action: 'approved',
-                                      })
-                                    }
-                                    className="p-1.5 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 transition cursor-pointer"
-                                    title="Approve Remote Date"
-                                  >
-                                    <Check className="w-4 h-4" />
-                                  </button>
-                                  <button
-                                    onClick={() =>
-                                      setSelectedActionItem({
-                                        type: 'remote',
-                                        id: item.id,
-                                        action: 'rejected',
-                                      })
-                                    }
-                                    className="p-1.5 rounded-lg bg-rose-50 text-rose-700 hover:bg-rose-100 transition cursor-pointer"
-                                    title="Reject Remote Date"
-                                  >
-                                    <X className="w-4 h-4" />
-                                  </button>
+                                  {item.user_id===user?.id ? <span className="text-[10px] text-slate-400">Awaiting review</span> : <>
+                                  <button onClick={()=>{setActionError('');setActionReason('');setSelectedActionItem({type:'remote',id:item.id,action:'approved'});}} className="p-1.5 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 transition cursor-pointer" title="Approve Remote Date"><Check className="w-4 h-4"/></button>
+                                  <button onClick={()=>{setActionError('');setActionReason('');setSelectedActionItem({type:'remote',id:item.id,action:'rejected'});}} className="p-1.5 rounded-lg bg-rose-50 text-rose-700 hover:bg-rose-100 transition cursor-pointer" title="Reject Remote Date"><X className="w-4 h-4"/></button></>}
                                 </div>
                               ) : (
                                 <span className="text-slate-400 text-[11px]">—</span>
@@ -499,6 +487,30 @@ export const RequestsApprovalsView: React.FC<RequestsApprovalsViewProps> = ({
                       ))}
                     </tbody>
                   </table>
+                )}
+              </div>
+            )}
+
+            {/* 3. OVERTIME APPROVALS */}
+            {subTab === 'overtime' && (
+              <div className="overflow-x-auto">
+                <div className="m-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+                  Calculated extra minutes are not payroll-eligible until approved. Managers cannot approve their own overtime; rejections require a reason.
+                </div>
+                {overtimeRequests.length===0 ? <div className="p-12 text-center text-slate-400"><Clock className="w-8 h-8 mx-auto mb-2 opacity-50"/><p className="text-sm font-semibold text-slate-700">No overtime requests</p></div> : (
+                  <table className="w-full text-left border-collapse text-xs"><thead><tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold uppercase tracking-wider text-[10px]">
+                    {isAdminOrManager&&<th className="py-3.5 px-4">Employee</th>}<th className="py-3.5 px-4">Date</th><th className="py-3.5 px-4">Requested</th><th className="py-3.5 px-4">Approved</th><th className="py-3.5 px-4">Status / Reason</th><th className="py-3.5 px-4 text-right">{isAdminOrManager?'Actions':'Your explanation'}</th>
+                  </tr></thead><tbody className="divide-y divide-slate-100">
+                    {overtimeRequests.map(item=><tr key={item.id} className="hover:bg-slate-50/80">
+                      {isAdminOrManager&&<td className="py-3.5 px-4"><div className="font-bold text-slate-900">{item.employee_name}</div><div className="text-[10px] text-slate-400">{item.employee_id} · {item.team}</div></td>}
+                      <td className="py-3.5 px-4 font-mono whitespace-nowrap">{item.attendance_date}</td>
+                      <td className="py-3.5 px-4 font-semibold tabular-nums">{Math.floor(item.requested_minutes/60)}h {item.requested_minutes%60}m</td>
+                      <td className="py-3.5 px-4 tabular-nums">{item.status==='approved'?`${Math.floor(item.approved_minutes/60)}h ${item.approved_minutes%60}m`:'—'}</td>
+                      <td className="py-3.5 px-4"><span className={`px-2 py-1 rounded-full text-[10px] font-bold capitalize ${item.status==='approved'?'bg-emerald-100 text-emerald-800':item.status==='pending'?'bg-amber-100 text-amber-800':item.status==='rejected'?'bg-rose-100 text-rose-800':'bg-slate-100 text-slate-600'}`}>{item.status}</span><div className="mt-1 text-[10px] text-slate-500">{item.reason||'No employee explanation added.'}</div>{item.action_reason&&<div className="mt-1 text-[10px] text-slate-500">{item.action_reason}</div>}{item.reviewed_by&&<div className="text-[10px] text-slate-500">Reviewed by {item.reviewed_by}</div>}</td>
+                      {isAdminOrManager&&<td className="py-3.5 px-4 text-right whitespace-nowrap">{item.status==='pending'&&item.user_id!==user?.id?<><button onClick={()=>{setActionError('');setActionReason('');setSelectedActionItem({type:'overtime',id:item.id,action:'approved'});}} className="p-1.5 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 mr-1" title="Approve overtime"><Check className="w-4 h-4"/></button><button onClick={()=>{setActionError('');setActionReason('');setSelectedActionItem({type:'overtime',id:item.id,action:'rejected'});}} className="p-1.5 rounded-lg bg-rose-50 text-rose-700 hover:bg-rose-100" title="Reject overtime"><X className="w-4 h-4"/></button></>:<span className="text-[10px] text-slate-400">{item.reviewed_by||'Awaiting review'}</span>}</td>}
+                      {!isAdminOrManager&&<td className="py-3.5 px-4 text-right">{item.status==='pending'?<button onClick={async()=>{const reason=window.prompt('Explain why overtime was required (minimum 5 characters).',item.reason||'');if(reason&&reason.trim().length>=5){try{await apiRequest(`/api/overtime/${item.id}/reason`,{method:'PUT',body:JSON.stringify({reason})});await fetchAllRequests();}catch(error){setActionError(error instanceof Error?error.message:'Unable to save overtime explanation.');}}}} className="text-xs font-semibold text-teal-700 hover:underline">{item.reason?'Edit reason':'Add reason'}</button>:<span className="text-xs text-slate-400">—</span>}</td>}
+                    </tr>)}
+                  </tbody></table>
                 )}
               </div>
             )}
@@ -584,32 +596,9 @@ export const RequestsApprovalsView: React.FC<RequestsApprovalsViewProps> = ({
                             <td className="py-3.5 px-4 text-right whitespace-nowrap">
                               {item.status === 'pending' ? (
                                 <div className="flex items-center justify-end gap-1.5">
-                                  <button
-                                    onClick={() =>
-                                      setSelectedActionItem({
-                                        type: 'corrections',
-                                        id: item.id,
-                                        action: 'approved',
-                                      })
-                                    }
-                                    className="p-1.5 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 transition cursor-pointer"
-                                    title="Approve Correction"
-                                  >
-                                    <Check className="w-4 h-4" />
-                                  </button>
-                                  <button
-                                    onClick={() =>
-                                      setSelectedActionItem({
-                                        type: 'corrections',
-                                        id: item.id,
-                                        action: 'rejected',
-                                      })
-                                    }
-                                    className="p-1.5 rounded-lg bg-rose-50 text-rose-700 hover:bg-rose-100 transition cursor-pointer"
-                                    title="Reject Correction"
-                                  >
-                                    <X className="w-4 h-4" />
-                                  </button>
+                                  {item.user_id===user?.id ? <span className="text-[10px] text-slate-400">Awaiting review</span> : canReviewCorrections ? <>
+                                  <button onClick={()=>{setActionError('');setActionReason('');setSelectedActionItem({type:'corrections',id:item.id,action:'approved'});}} className="p-1.5 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 transition cursor-pointer" title="Approve Correction"><Check className="w-4 h-4"/></button>
+                                  <button onClick={()=>{setActionError('');setActionReason('');setSelectedActionItem({type:'corrections',id:item.id,action:'rejected'});}} className="p-1.5 rounded-lg bg-rose-50 text-rose-700 hover:bg-rose-100 transition cursor-pointer" title="Reject Correction"><X className="w-4 h-4"/></button></> : <span className="text-[10px] text-slate-400">HR review required</span>}
                                 </div>
                               ) : (
                                 <span className="text-slate-400 text-[11px]">—</span>
@@ -693,14 +682,15 @@ export const RequestsApprovalsView: React.FC<RequestsApprovalsViewProps> = ({
               <strong className="text-slate-900">{selectedActionItem.action}</strong>?
             </p>
 
+            {actionError && <div role="alert" className="mb-3 rounded-lg bg-rose-50 text-rose-700 p-2 text-xs">{actionError}</div>}
             <div className="mb-4">
               <label className="block text-xs font-semibold text-slate-700 mb-1">
-                Remarks / Reason (Optional)
+                Remarks / Reason {selectedActionItem.action==='rejected'?'(Required)':'(Optional)'}
               </label>
               <textarea
                 value={actionReason}
                 onChange={e => setActionReason(e.target.value)}
-                placeholder="Add optional notes for the audit trail..."
+                placeholder={selectedActionItem.action==='rejected'?'Enter the reason for rejection…':'Add optional notes for the audit trail…'}
                 rows={3}
                 className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 focus:outline-none focus:border-teal-500"
               />

@@ -1,335 +1,231 @@
 import * as XLSX from 'xlsx';
-import { D1DatabaseLike } from '../db/types.ts';
-import { formatMinutesToHumanDuration, formatTime12FromHHMM } from '../utils/time.ts';
+import type { D1DatabaseLike } from '../db/types.ts';
+import { formatMinutesToHumanDuration, formatTime12FromHHMM, getDhakaDateString, getDhakaDayOfWeek } from '../utils/time.ts';
+import { calculateLeaveBreakdown, dateRange, ensureLeaveBalances, getEmployeeScheduleTimeline, getLeavePolicy, getHolidaysInRange } from '../utils/workforce.ts';
 
-interface ExportFilterParams {
-  startDate?: string;
-  endDate?: string;
-  team?: string;
-  userId?: string;
-}
+interface ExportFilterParams { startDate?: string; endDate?: string; team?: string; userId?: string; status?: string; }
 
-export async function generateBossExcelWorkbook(
-  db: D1DatabaseLike,
-  filters: ExportFilterParams
-): Promise<Uint8Array> {
-  const wb = XLSX.utils.book_new();
+export async function generateBossExcelWorkbook(db: D1DatabaseLike, filters: ExportFilterParams): Promise<Uint8Array> {
+  const today=getDhakaDateString();
+  const startDate=filters.startDate||`${today.slice(0,7)}-01`;
+  const endDate=filters.endDate||today;
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(startDate)||!/^\d{4}-\d{2}-\d{2}$/.test(endDate)||startDate>endDate)
+    throw new Error('Select a valid report date range.');
+  const reportDates=dateRange(startDate,endDate);
+  if(!reportDates.length||reportDates.length>366)throw new Error('Reports are limited to a maximum of 366 calendar days.');
 
-  // 1. Fetch data
-  let employeeSql = 'SELECT id, employee_id, name, email, role, team, designation, status, joining_date FROM users WHERE 1=1';
-  const employeeParams: unknown[] = [];
-  if (filters.userId) { employeeSql += ' AND id=?'; employeeParams.push(filters.userId); }
-  if (filters.team) { employeeSql += ' AND team=?'; employeeParams.push(filters.team); }
-  employeeSql += ' ORDER BY employee_id COLLATE NOCASE';
-  const usersRes = await db.prepare(employeeSql).bind(...employeeParams).all<Record<string, unknown>>();
-  const users = (usersRes.results || []).sort((a,b)=>String(a.employee_id).localeCompare(String(b.employee_id),'en',{numeric:true,sensitivity:'base'}));
-  const userMap = new Map<string, Record<string, unknown>>(users.map(u => [String(u.id), u]));
-
-  const visibleIds = new Set(users.map(u => String(u.id)));
-  const settings = await db.prepare("SELECT work_start_time, work_end_time FROM office_settings WHERE id='default'").first<{work_start_time:string;work_end_time:string}>();
-  const scheduledStart = settings?.work_start_time || '11:00';
-  const scheduledEnd = settings?.work_end_time || '19:00';
-
-  // Attendance records query
-  let attQuery = 'SELECT * FROM attendance_records WHERE 1=1';
-  const attParams: unknown[] = [];
-  if (filters.startDate) {
-    attQuery += ' AND attendance_date >= ?';
-    attParams.push(filters.startDate);
+  const wb=XLSX.utils.book_new();
+  let employeeSql='SELECT id,employee_id,name,email,role,team,designation,status,joining_date,employment_end_date FROM users WHERE 1=1';
+  const employeeParams:unknown[]=[];
+  if(filters.userId){employeeSql+=' AND id=?';employeeParams.push(filters.userId);}
+  if(filters.team){employeeSql+=' AND team=?';employeeParams.push(filters.team);}
+  employeeSql+=' ORDER BY employee_id COLLATE NOCASE';
+  const usersRes=await db.prepare(employeeSql).bind(...employeeParams).all<Record<string,unknown>>();
+  const users=(usersRes.results||[]).sort((a,b)=>String(a.employee_id).localeCompare(String(b.employee_id),'en',{numeric:true,sensitivity:'base'}));
+  const userMap=new Map(users.map(u=>[String(u.id),u]));
+  const visibleIds=new Set(users.map(u=>String(u.id)));
+  const settings=await db.prepare("SELECT work_start_time,work_end_time,weekly_holidays FROM office_settings WHERE id='default'")
+    .first<{work_start_time:string;work_end_time:string;weekly_holidays:string}>();
+  const policy=await getLeavePolicy(db);
+  const holidayRows=(await db.prepare('SELECT * FROM holidays WHERE date<=? AND COALESCE(end_date,date)>=? ORDER BY date ASC')
+    .bind(endDate,startDate).all<Record<string,unknown>>()).results||[];
+  const holidayCalc=await getHolidaysInRange(db,startDate,endDate);
+  const scheduleTimelineMap=new Map<string,Awaited<ReturnType<typeof getEmployeeScheduleTimeline>>>();
+  const currentYear=Number(today.slice(0,4));
+  for(const u of users){
+    scheduleTimelineMap.set(String(u.id),await getEmployeeScheduleTimeline(db,String(u.id)));
+    for(let year=Number(startDate.slice(0,4));year<=Number(endDate.slice(0,4));year++)if(year>=currentYear)await ensureLeaveBalances(db,String(u.id),year,String(u.joining_date));
   }
-  if (filters.endDate) {
-    attQuery += ' AND attendance_date <= ?';
-    attParams.push(filters.endDate);
-  }
-  if (filters.userId) {
-    attQuery += ' AND user_id = ?';
-    attParams.push(filters.userId);
-  }
-  attQuery += ' ORDER BY attendance_date DESC, in_time ASC';
 
-  const attRes = await db.prepare(attQuery).bind(...attParams).all<Record<string, unknown>>();
-  const attendanceRecords = (attRes.results || []).filter(r => visibleIds.has(String(r.user_id)));
+  const attParams:unknown[]=[startDate,endDate];
+  let attQuery='SELECT * FROM attendance_records WHERE attendance_date>=? AND attendance_date<=?';
+  if(filters.userId){attQuery+=' AND user_id=?';attParams.push(filters.userId);}
+  attQuery+=' ORDER BY attendance_date DESC,in_time ASC';
+  const attendanceRecords=((await db.prepare(attQuery).bind(...attParams).all<Record<string,unknown>>()).results||[])
+    .filter(r=>visibleIds.has(String(r.user_id)));
+  const dailyAttendanceRecords=filters.status?attendanceRecords.filter(r=>String(r.status)===filters.status):attendanceRecords;
 
-  // Leave records query
-  let leaveQuery = `
-    SELECT lr.*, u.employee_id, u.name as employee_name, u.team, lc.name as leave_type_name
-    FROM leave_requests lr
-    JOIN users u ON lr.user_id = u.id
-    JOIN leave_categories lc ON lr.category_id = lc.id
-    WHERE 1=1
-  `;
-  const leaveParams: unknown[] = [];
-  if (filters.startDate) {
-    leaveQuery += ' AND lr.end_date >= ?';
-    leaveParams.push(filters.startDate);
-  }
-  if (filters.endDate) {
-    leaveQuery += ' AND lr.start_date <= ?';
-    leaveParams.push(filters.endDate);
-  }
-  leaveQuery += ' ORDER BY lr.created_at DESC';
-  const leaveRes = await db.prepare(leaveQuery).bind(...leaveParams).all<Record<string, unknown>>();
-  const leaveRecords = (leaveRes.results || []).filter(r => visibleIds.has(String(r.user_id)));
+  let leaveQuery=`SELECT lr.*,u.employee_id,u.name AS employee_name,u.team,lc.name AS leave_type_name,lc.requires_balance
+    FROM leave_requests lr JOIN users u ON lr.user_id=u.id JOIN leave_categories lc ON lr.category_id=lc.id
+    WHERE lr.end_date>=? AND lr.start_date<=?`;
+  const leaveParams:unknown[]=[startDate,endDate];
+  if(filters.userId){leaveQuery+=' AND lr.user_id=?';leaveParams.push(filters.userId);}
+  if(filters.team){leaveQuery+=' AND u.team=?';leaveParams.push(filters.team);}
+  leaveQuery+=' ORDER BY lr.created_at DESC';
+  const leaveRecords=((await db.prepare(leaveQuery).bind(...leaveParams).all<Record<string,unknown>>()).results||[])
+    .filter(r=>visibleIds.has(String(r.user_id)));
 
-  // Remote records query
-  let remoteQuery = `
-    SELECT rr.*, u.employee_id, u.name as employee_name, u.team
-    FROM remote_requests rr
-    JOIN users u ON rr.user_id = u.id
-    ORDER BY rr.request_date DESC
-  `;
-  const remoteRes = await db.prepare(remoteQuery).all<Record<string, unknown>>();
-  const remoteRecords = (remoteRes.results || []).filter(r => visibleIds.has(String(r.user_id)) && (!filters.startDate || String(r.request_date) >= filters.startDate) && (!filters.endDate || String(r.request_date) <= filters.endDate));
+  let remoteQuery=`SELECT rr.*,u.employee_id,u.name AS employee_name,u.team FROM remote_requests rr JOIN users u ON rr.user_id=u.id
+    WHERE rr.request_date>=? AND rr.request_date<=?`;
+  const remoteParams:unknown[]=[startDate,endDate];
+  if(filters.userId){remoteQuery+=' AND rr.user_id=?';remoteParams.push(filters.userId);}
+  if(filters.team){remoteQuery+=' AND u.team=?';remoteParams.push(filters.team);}
+  remoteQuery+=' ORDER BY rr.request_date DESC';
+  const remoteRecords=((await db.prepare(remoteQuery).bind(...remoteParams).all<Record<string,unknown>>()).results||[]).filter(r=>visibleIds.has(String(r.user_id)));
+  const approvedHalfDayLeaveKeys=new Set(leaveRecords.filter(r=>r.status==='approved'&&Number(r.is_half_day)===1&&String(r.start_date)===String(r.end_date)).map(r=>`${r.user_id}|${r.start_date}`));
 
-  // Corrections query
-  const corrRes = await db
-    .prepare(`
-      SELECT ac.*, u.employee_id, u.name as employee_name, u.team
-      FROM attendance_corrections ac
-      JOIN users u ON ac.user_id = u.id
-      ORDER BY ac.created_at DESC
-    `)
-    .all<Record<string, unknown>>();
-  const correctionRecords = (corrRes.results || []).filter(r => visibleIds.has(String(r.user_id)) && (!filters.startDate || String(r.attendance_date) >= filters.startDate) && (!filters.endDate || String(r.attendance_date) <= filters.endDate));
+  let correctionQuery=`SELECT ac.*,u.employee_id,u.name AS employee_name,u.team FROM attendance_corrections ac JOIN users u ON ac.user_id=u.id
+    WHERE ac.attendance_date>=? AND ac.attendance_date<=?`;
+  const correctionParams:unknown[]=[startDate,endDate];
+  if(filters.userId){correctionQuery+=' AND ac.user_id=?';correctionParams.push(filters.userId);}
+  if(filters.team){correctionQuery+=' AND u.team=?';correctionParams.push(filters.team);}
+  correctionQuery+=' ORDER BY ac.attendance_date DESC';
+  const correctionRecords=((await db.prepare(correctionQuery).bind(...correctionParams).all<Record<string,unknown>>()).results||[]).filter(r=>visibleIds.has(String(r.user_id)));
 
-  // Holidays
-  const holRes = await db.prepare('SELECT * FROM holidays ORDER BY date ASC').all<Record<string, unknown>>();
-  const holidays = holRes.results || [];
+  let overtimeQuery=`SELECT o.*,u.employee_id,u.name AS employee_name,u.team FROM overtime_requests o JOIN users u ON o.user_id=u.id WHERE o.attendance_date>=? AND o.attendance_date<=?`;
+  const overtimeParams:unknown[]=[startDate,endDate];
+  if(filters.userId){overtimeQuery+=' AND o.user_id=?';overtimeParams.push(filters.userId);}
+  if(filters.team){overtimeQuery+=' AND u.team=?';overtimeParams.push(filters.team);}
+  overtimeQuery+=' ORDER BY o.attendance_date DESC';
+  const overtimeRequests=((await db.prepare(overtimeQuery).bind(...overtimeParams).all<Record<string,unknown>>()).results||[]).filter(r=>visibleIds.has(String(r.user_id)));
+  const overtimeByAttendance=new Map(overtimeRequests.map(row=>[String(row.attendance_record_id),row]));
 
-  // ==========================================
-  // SHEET 1: Daily Attendance Sheet
-  // ==========================================
-  const dailyRows = attendanceRecords.map(rec => {
-    const user = userMap.get(String(rec.user_id));
-    let gpsStatus = 'N/A (Remote)';
-    if (rec.work_mode === 'office') {
-      gpsStatus = rec.in_verified ? `Verified (${rec.in_distance_meters || 0}m)` : 'Failed Geofence';
-    }
-
+  // Daily attendance uses the schedule captured at clock-in, not today's office policy.
+  const dailyRows=dailyAttendanceRecords.map(rec=>{
+    const employee=userMap.get(String(rec.user_id));
+    let snapshot:Record<string,unknown>={};
+    try{snapshot=JSON.parse(String(rec.schedule_snapshot||'{}'));}catch{snapshot={};}
+    const schedule=scheduleTimelineMap.get(String(rec.user_id))?.forDate(String(rec.attendance_date));
+    const scheduledStart=String(snapshot.attendance_start_time||snapshot.work_start_time||schedule?.workStartTime||settings?.work_start_time||'11:00');
+    const scheduledEnd=String(snapshot.attendance_end_time||snapshot.work_end_time||schedule?.workEndTime||settings?.work_end_time||'19:00');
+    const hasHalfDayLeave=approvedHalfDayLeaveKeys.has(`${rec.user_id}|${rec.attendance_date}`);
+    const gps=rec.work_mode==='office'?(rec.in_verified?`Verified (${rec.in_distance_meters||0}m)`:'Failed geofence'):'N/A (Remote)';
     return {
-      'Date': rec.attendance_date,
-      'Employee ID': user ? user.employee_id : rec.user_id,
-      'Employee Name': user ? user.name : 'Unknown',
-      'Team': user ? user.team : 'General',
-      'Work Mode': String(rec.work_mode).toUpperCase(),
-      'Status': String(rec.status).toUpperCase(),
-      'Scheduled IN': formatTime12FromHHMM(scheduledStart),
-      'Scheduled OUT': formatTime12FromHHMM(scheduledEnd),
-      'Actual IN': formatTime12FromHHMM(rec.in_time as string),
-      'Actual OUT': formatTime12FromHHMM(rec.out_time as string),
-      'Total Elapsed Hours': formatMinutesToHumanDuration(Number(rec.total_duration_minutes) || 0),
-      'Late Minutes': Number(rec.late_minutes) || 0,
-      'Extra Minutes': Number(rec.extra_minutes) || 0,
-      'Shortfall Minutes': Number(rec.shortfall_minutes) || 0,
-      'GPS Verification Result': gpsStatus,
+      'Date':rec.attendance_date,'Employee ID':employee?.employee_id||rec.user_id,'Employee Name':employee?.name||'Unknown','Department':employee?.team||'General',
+      'Work Mode':String(rec.work_mode).toUpperCase(),'Status':hasHalfDayLeave?'HALF_DAY LEAVE + ATTENDANCE':String(rec.status).toUpperCase(),
+      'Scheduled IN':formatTime12FromHHMM(scheduledStart),'Scheduled OUT':formatTime12FromHHMM(scheduledEnd),
+      'Actual IN':formatTime12FromHHMM(rec.in_time as string),'Actual OUT':formatTime12FromHHMM(rec.out_time as string),
+      'Total Elapsed':formatMinutesToHumanDuration(Number(rec.total_duration_minutes)||0),'Late Minutes':Number(rec.late_minutes)||0,
+      'Calculated Extra Minutes':Number(rec.extra_minutes)||0,'Approved Overtime Minutes':Number(overtimeByAttendance.get(String(rec.id))?.approved_minutes||0),
+      'Overtime Approval Status':String(overtimeByAttendance.get(String(rec.id))?.status||'not_requested'),'Shortfall Minutes':Number(rec.shortfall_minutes)||0,'GPS Verification':gps,
     };
   });
+  const wsDaily=XLSX.utils.json_to_sheet(dailyRows);
+  wsDaily['!cols']=[{wch:12},{wch:14},{wch:22},{wch:20},{wch:12},{wch:14},{wch:14},{wch:14},{wch:14},{wch:14},{wch:18},{wch:16},{wch:18},{wch:14},{wch:16},{wch:22}];
+  XLSX.utils.book_append_sheet(wb,wsDaily,'Daily Attendance');
 
-  const wsDaily = XLSX.utils.json_to_sheet(dailyRows);
-  wsDaily['!cols'] = [
-    { wch: 12 }, // Date
-    { wch: 14 }, // Emp ID
-    { wch: 22 }, // Name
-    { wch: 20 }, // Team
-    { wch: 12 }, // Mode
-    { wch: 14 }, // Status
-    { wch: 14 }, // Sched IN
-    { wch: 14 }, // Sched OUT
-    { wch: 14 }, // Actual IN
-    { wch: 14 }, // Actual OUT
-    { wch: 18 }, // Duration
-    { wch: 14 }, // Late
-    { wch: 14 }, // Extra
-    { wch: 16 }, // Shortfall
-    { wch: 24 }, // GPS
-  ];
-  XLSX.utils.book_append_sheet(wb, wsDaily, 'Daily Attendance');
-
-  // ==========================================
-  // SHEET 2: Monthly Summary Sheet
-  // ==========================================
-  const summaryMap = new Map<string, {
-    empId: string;
-    name: string;
-    team: string;
-    officeDays: number;
-    remoteDays: number;
-    leaveDays: number;
-    halfDays: number;
-    lateDays: number;
-    totalLateMinutes: number;
-    totalExtraMinutes: number;
-    totalMinutes: number;
-    missingOut: number;
-  }>();
-
-  for (const u of users) {
-    summaryMap.set(String(u.id), {
-      empId: String(u.employee_id),
-      name: String(u.name),
-      team: String(u.team),
-      officeDays: 0,
-      remoteDays: 0,
-      leaveDays: 0,
-      halfDays: 0,
-      lateDays: 0,
-      totalLateMinutes: 0,
-      totalExtraMinutes: 0,
-      totalMinutes: 0,
-      missingOut: 0,
+  // Period summary: only scheduled working days enter the absence denominator.
+  const summaryRows:Record<string,unknown>[]=[];
+  for(const u of users){
+    const id=String(u.id);const scheduleTimeline=scheduleTimelineMap.get(id)!;
+    const employmentStart=String(u.joining_date||'0000-01-01');
+    const employmentEnd=u.employment_end_date?String(u.employment_end_date):(u.status==='inactive'?today:'9999-12-31');
+    const employedDates=reportDates.filter(date=>date>=employmentStart&&date<=employmentEnd);
+    const scheduledDayUnits=employedDates.flatMap(date=>{
+      const weeklyOff=scheduleTimeline.forDate(date).weeklyHolidays.includes(getDhakaDayOfWeek(date));
+      const companyHoliday=holidayRows.find(h=>date>=String(h.date)&&date<=String(h.end_date||h.date));
+      if(weeklyOff||(companyHoliday&&Number(companyHoliday.is_full_day??1)===1))return [];
+      return [{date,days:companyHoliday&&Number(companyHoliday.is_full_day??1)===0?0.5:1}];
+    });
+    const scheduledDates=scheduledDayUnits.map(item=>item.date);
+    const scheduledWorkdayUnits=scheduledDayUnits.reduce((sum,item)=>sum+item.days,0);
+    const employeeAttendance=attendanceRecords.filter(r=>String(r.user_id)===id);
+    const employeeLeaves=leaveRecords.filter(r=>String(r.user_id)===id&&r.status==='approved');
+    const halfDayLeaveDates=new Set(employeeLeaves.filter(r=>Number(r.is_half_day)===1&&String(r.start_date)===String(r.end_date)).map(r=>String(r.start_date)));
+    const attendanceOnScheduled=employeeAttendance.filter(r=>scheduledDates.includes(String(r.attendance_date)));
+    const attendanceUnits=attendanceOnScheduled.reduce((sum,r)=>sum+(halfDayLeaveDates.has(String(r.attendance_date))||r.status==='half_day'?0.5:1),0);
+    let leaveDays=0;
+    for(const leave of employeeLeaves){
+      const clippedStart=String(leave.start_date)>startDate?String(leave.start_date):startDate;
+      const clippedEnd=String(leave.end_date)<endDate?String(leave.end_date):endDate;
+      if(clippedStart>clippedEnd)continue;
+      try{
+        let snapshot:Record<string,unknown>={};
+        try{snapshot=JSON.parse(String(leave.calculation_snapshot||'{}'));}catch{snapshot={};}
+        const savedDates=Array.isArray(snapshot.chargeableDates)?snapshot.chargeableDates as Array<{date?:string;days?:number}>:null;
+        if(savedDates){
+          leaveDays+=savedDates.filter(item=>String(item.date)>=clippedStart&&String(item.date)<=clippedEnd).reduce((sum,item)=>sum+(Number(item.days)||0),0);
+        }else if(clippedStart===String(leave.start_date)&&clippedEnd===String(leave.end_date)){
+          let legacyBreakdown:Record<string,number>={};try{legacyBreakdown=JSON.parse(String(leave.days_by_year||'{}'));}catch{legacyBreakdown={};}
+          leaveDays+=Object.values(legacyBreakdown).reduce((sum,n)=>sum+(Number(n)||0),0)||Number(leave.days_count)||0;
+        }else{
+          const breakdown=calculateLeaveBreakdown({startDate:clippedStart,endDate:clippedEnd,isHalfDay:Number(leave.is_half_day)===1,
+            weeklyHolidays:scheduleTimeline.forDate(clippedStart).weeklyHolidays,weeklyHolidaysForDate:date=>scheduleTimeline.forDate(date).weeklyHolidays,holidays:holidayCalc,excludeWeeklyHolidays:policy.excludeWeeklyHolidays,excludePublicHolidays:policy.excludePublicHolidays});
+          leaveDays+=Object.values(breakdown).reduce((sum,n)=>sum+n,0);
+        }
+      }catch{/* A range containing only non-chargeable days contributes zero. */}
+    }
+    const officeDays=attendanceOnScheduled.filter(r=>r.work_mode==='office').reduce((sum,r)=>sum+(halfDayLeaveDates.has(String(r.attendance_date))||r.status==='half_day'?0.5:1),0);
+    const remoteDays=attendanceOnScheduled.filter(r=>r.work_mode==='remote').reduce((sum,r)=>sum+(halfDayLeaveDates.has(String(r.attendance_date))||r.status==='half_day'?0.5:1),0);
+    const absentDays=Math.max(0,scheduledWorkdayUnits-attendanceUnits-leaveDays);
+    const calculatedExtra=employeeAttendance.reduce((sum,r)=>sum+(Number(r.extra_minutes)||0),0);
+    const approvedOvertime=employeeAttendance.reduce((sum,r)=>sum+Number(overtimeByAttendance.get(String(r.id))?.approved_minutes||0),0);
+    summaryRows.push({
+      'Employee ID':u.employee_id,'Employee Name':u.name,'Department':u.team,'Employment Status':u.status,
+      'Scheduled Workdays':Number(scheduledWorkdayUnits.toFixed(2)),'Office Attendance Days':officeDays,'Remote Attendance Days':remoteDays,
+      'Approved Leave Days':Number(leaveDays.toFixed(2)),'Unexcused Absence Days':Number(absentDays.toFixed(2)),
+      'Attendance Half Days':employeeAttendance.filter(r=>r.status==='half_day').length,
+      'Late Days':employeeAttendance.filter(r=>Number(r.late_minutes)>0).length,
+      'Late Minutes':employeeAttendance.reduce((sum,r)=>sum+(Number(r.late_minutes)||0),0),
+      'Calculated Extra Minutes':calculatedExtra,'Approved Overtime Minutes':approvedOvertime,
+      'Missing OUT':employeeAttendance.filter(r=>r.in_time&&!r.out_time).length,
+      'Total Attendance Time':formatMinutesToHumanDuration(employeeAttendance.reduce((sum,r)=>sum+(Number(r.total_duration_minutes)||0),0)),
     });
   }
+  const wsSummary=XLSX.utils.json_to_sheet(summaryRows);
+  wsSummary['!cols']=[{wch:14},{wch:22},{wch:20},{wch:14},{wch:16},{wch:18},{wch:18},{wch:18},{wch:20},{wch:18},{wch:12},{wch:14},{wch:18},{wch:18},{wch:14},{wch:22}];
+  XLSX.utils.book_append_sheet(wb,wsSummary,'Period Summary');
 
-  for (const r of attendanceRecords) {
-    const s = summaryMap.get(String(r.user_id));
-    if (s) {
-      if (r.work_mode === 'office') s.officeDays += 1;
-      if (r.work_mode === 'remote') s.remoteDays += 1;
-      if (r.status === 'half_day') s.halfDays += 1;
-      if (r.status === 'missing_out') s.missingOut += 1;
-      if (Number(r.late_minutes) > 0) {
-        s.lateDays += 1;
-        s.totalLateMinutes += Number(r.late_minutes);
-      }
-      s.totalExtraMinutes += Number(r.extra_minutes) || 0;
-      s.totalMinutes += Number(r.total_duration_minutes) || 0;
-    }
-  }
-
-  // Count the approved leave days overlapping this report's date window.
-  // Use the same inclusive day-count policy as the existing leave system.
-  for (const r of leaveRecords) {
-    if (r.status !== 'approved') continue;
-    const summary = summaryMap.get(String(r.user_id));
-    if (!summary) continue;
-    const start = String(r.start_date) > String(filters.startDate || '0000-01-01') ? String(r.start_date) : String(filters.startDate || r.start_date);
-    const end = String(r.end_date) < String(filters.endDate || '9999-12-31') ? String(r.end_date) : String(filters.endDate || r.end_date);
-    const count = Math.floor((Date.parse(end + 'T00:00:00Z') - Date.parse(start + 'T00:00:00Z')) / 86_400_000) + 1;
-    if (count > 0 && Number.isFinite(count)) {
-      summary.leaveDays += Number(r.is_half_day) && String(r.start_date) === String(r.end_date) ? 0.5 : count;
-    }
-  }
-
-  const monthlyRows = Array.from(summaryMap.values()).map(s => ({
-    'Employee ID': s.empId,
-    'Employee Name': s.name,
-    'Team': s.team,
-    'Office Days': s.officeDays,
-    'Remote Days': s.remoteDays,
-    'Approved Leave Days': s.leaveDays,
-    'Half Days': s.halfDays,
-    'Late Days': s.lateDays,
-    'Missing OUT': s.missingOut,
-    'Total Late (Minutes)': s.totalLateMinutes,
-    'Total Extra (Minutes)': s.totalExtraMinutes,
-    'Total Attendance Hours': formatMinutesToHumanDuration(s.totalMinutes),
+  const leaveRows=leaveRecords.map(r=>({
+    'Employee ID':r.employee_id,'Employee Name':r.employee_name,'Department':r.team,'Leave Category':r.leave_type_name,
+    'Start Date':r.start_date,'End Date':r.end_date,'Requested Days':r.days_count,'Days by Year':r.days_by_year||'',
+    'Half Day':Number(r.is_half_day)?String(r.half_day_type||'Yes'):'No','Reason':r.reason||'None provided',
+    'Status':String(r.status).toUpperCase(),'Source':r.source||'employee_request','Approved By':r.approved_by||'Pending','Decision Reason':r.action_reason||'',
   }));
+  XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(leaveRows),'Leave Requests');
 
-  const wsMonthly = XLSX.utils.json_to_sheet(monthlyRows);
-  wsMonthly['!cols'] = [
-    { wch: 14 },
-    { wch: 22 },
-    { wch: 20 },
-    { wch: 12 },
-    { wch: 12 },
-    { wch: 18 },
-    { wch: 12 },
-    { wch: 12 },
-    { wch: 12 },
-    { wch: 18 },
-    { wch: 18 },
-    { wch: 22 },
-  ];
-  XLSX.utils.book_append_sheet(wb, wsMonthly, 'Monthly Summary');
+  const remoteRows=remoteRecords.map(r=>({'Employee ID':r.employee_id,'Employee Name':r.employee_name,'Department':r.team,'Date':r.request_date,
+    'Reason':r.reason||'None provided','Status':String(r.status).toUpperCase(),'Approved By':r.approved_by||'Pending','Decision Reason':r.action_reason||''}));
+  XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(remoteRows),'Remote Work');
 
-  // ==========================================
-  // SHEET 3: Leave Report
-  // ==========================================
-  const leaveRows = leaveRecords.map(r => ({
-    'Employee ID': r.employee_id,
-    'Employee Name': r.employee_name,
-    'Team': r.team,
-    'Leave Category': r.leave_type_name,
-    'Start Date': r.start_date,
-    'End Date': r.end_date,
-    'Total Days': r.days_count,
-    'Half Day': r.is_half_day ? String(r.half_day_type) : 'No',
-    'Reason': r.reason || 'None provided',
-    'Status': String(r.status).toUpperCase(),
-    'Approved By': r.approved_by || 'Pending',
+  const correctionRows=correctionRecords.map(r=>({'Employee ID':r.employee_id,'Employee Name':r.employee_name,'Department':r.team,'Date':r.attendance_date,
+    'Correction Type':r.correction_type,'Requested IN':formatTime12FromHHMM(r.requested_in_time as string),'Requested OUT':formatTime12FromHHMM(r.requested_out_time as string),
+    'Explanation':r.explanation,'Status':String(r.status).toUpperCase(),'Approved By':r.approved_by||'Pending','Decision Reason':r.action_reason||''}));
+  XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(correctionRows),'Corrections');
+
+  const holRows=holidayRows.map(h=>({'Holiday Name':h.name,'Start Date':h.date,'End Date':h.end_date||h.date,'Category':h.description||'Company Holiday',
+    'Full Day':Number(h.is_full_day??1)===1?'Yes':'No — half day'}));
+  XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(holRows),'Holiday Calendar');
+
+  // Employee-wise annual entitlement report, including unused/unpaid categories.
+  let balanceSql=`SELECT lb.*,lc.name AS category_name,lc.paid,lc.requires_balance,u.employee_id,u.name AS employee_name,u.team,
+    COALESCE((SELECT ee.annual_days FROM employee_leave_entitlements ee WHERE ee.user_id=lb.user_id AND ee.category_id=lb.category_id AND ee.effective_from_year<=lb.year ORDER BY ee.effective_from_year DESC LIMIT 1),lc.default_days_per_year) AS annual_entitlement_days
+    FROM leave_balances lb JOIN leave_categories lc ON lc.id=lb.category_id JOIN users u ON u.id=lb.user_id WHERE lb.year BETWEEN ? AND ?`;
+  const balanceParams:unknown[]=[Number(startDate.slice(0,4)),Number(endDate.slice(0,4))];
+  if(filters.userId){balanceSql+=' AND lb.user_id=?';balanceParams.push(filters.userId);}
+  if(filters.team){balanceSql+=' AND u.team=?';balanceParams.push(filters.team);}
+  balanceSql+=' ORDER BY u.employee_id,lb.year,lc.name';
+  const balances=(await db.prepare(balanceSql).bind(...balanceParams).all<Record<string,unknown>>()).results||[];
+  const balanceRows=balances.filter(r=>visibleIds.has(String(r.user_id))).map(r=>({
+    'Employee ID':r.employee_id,'Employee Name':r.employee_name,'Department':r.team,'Leave Year':r.year,'Leave Category':r.category_name,
+    'Paid':Number(r.paid)===1?'Yes':'No','Quota Required':Number(r.requires_balance)===1?'Yes':'No',
+    'Annual Entitlement':r.annual_entitlement_days,'Allocated Days (incl. carry-forward)':r.allocated_days,'Used Days':r.used_days,'Pending Days':r.pending_days,
+    'Remaining Days':Number(r.requires_balance)===1?Math.max(0,Number(r.allocated_days)-Number(r.used_days)-Number(r.pending_days)):'Unlimited',
   }));
+  XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(balanceRows),'Leave Balances');
 
-  const wsLeave = XLSX.utils.json_to_sheet(leaveRows);
-  wsLeave['!cols'] = [
-    { wch: 14 },
-    { wch: 22 },
-    { wch: 18 },
-    { wch: 16 },
-    { wch: 12 },
-    { wch: 12 },
-    { wch: 12 },
-    { wch: 14 },
-    { wch: 26 },
-    { wch: 12 },
-    { wch: 16 },
-  ];
-  XLSX.utils.book_append_sheet(wb, wsLeave, 'Leave Requests');
-
-  // ==========================================
-  // SHEET 4: Remote Work Report
-  // ==========================================
-  const remoteRows = remoteRecords.map(r => ({
-    'Employee ID': r.employee_id,
-    'Employee Name': r.employee_name,
-    'Team': r.team,
-    'Date': r.request_date,
-    'Reason': r.reason || 'None provided',
-    'Status': String(r.status).toUpperCase(),
-    'Approved By': r.approved_by || 'Pending',
+  let ledgerSql=`SELECT lt.*,lc.name AS category_name,u.employee_id,u.name AS employee_name,u.team FROM leave_transactions lt
+    JOIN leave_categories lc ON lc.id=lt.category_id JOIN users u ON u.id=lt.user_id WHERE lt.year BETWEEN ? AND ?`;
+  const ledgerParams:unknown[]=[Number(startDate.slice(0,4)),Number(endDate.slice(0,4))];
+  if(filters.userId){ledgerSql+=' AND lt.user_id=?';ledgerParams.push(filters.userId);}
+  if(filters.team){ledgerSql+=' AND u.team=?';ledgerParams.push(filters.team);}
+  ledgerSql+=' ORDER BY lt.created_at DESC';
+  const ledger=(await db.prepare(ledgerSql).bind(...ledgerParams).all<Record<string,unknown>>()).results||[];
+  const ledgerRows=ledger.filter(r=>visibleIds.has(String(r.user_id))).map(r=>({
+    'Employee ID':r.employee_id,'Employee Name':r.employee_name,'Department':r.team,'Year':r.year,'Category':r.category_name,
+    'Transaction':r.transaction_type,'Days Delta':r.days_delta,'Reference':r.reference_id,'Reason':r.reason,
+    'Recorded By':r.created_by,'Recorded At':new Date(Number(r.created_at)).toISOString(),
   }));
-  const wsRemote = XLSX.utils.json_to_sheet(remoteRows);
-  wsRemote['!cols'] = [
-    { wch: 14 },
-    { wch: 22 },
-    { wch: 18 },
-    { wch: 14 },
-    { wch: 26 },
-    { wch: 14 },
-    { wch: 16 },
-  ];
-  XLSX.utils.book_append_sheet(wb, wsRemote, 'Remote Work');
+  XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(ledgerRows),'Leave Transactions');
 
-  // ==========================================
-  // SHEET 5: Attendance Corrections
-  // ==========================================
-  const corrRows = correctionRecords.map(r => ({
-    'Employee ID': r.employee_id,
-    'Employee Name': r.employee_name,
-    'Date': r.attendance_date,
-    'Correction Type': r.correction_type,
-    'Requested IN': formatTime12FromHHMM(r.requested_in_time as string),
-    'Requested OUT': formatTime12FromHHMM(r.requested_out_time as string),
-    'Explanation': r.explanation,
-    'Status': String(r.status).toUpperCase(),
-    'Approved By': r.approved_by || 'Pending',
+  const overtimeRows=overtimeRequests.map(o=>({
+    'Date':o.attendance_date,'Employee ID':o.employee_id,'Employee Name':o.employee_name,'Department':o.team,
+    'Requested Minutes':o.requested_minutes,'Approved Minutes':o.approved_minutes,'Status':o.status,'Reason':o.reason,
+    'Reviewed By':o.reviewed_by||'','Review Reason':o.action_reason||'',
+    'Submitted At':new Date(Number(o.submitted_at)).toISOString(),'Reviewed At':o.reviewed_at?new Date(Number(o.reviewed_at)).toISOString():''
   }));
-  const wsCorr = XLSX.utils.json_to_sheet(corrRows);
-  XLSX.utils.book_append_sheet(wb, wsCorr, 'Corrections');
+  XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(overtimeRows),'Overtime Approvals');
 
-  // ==========================================
-  // SHEET 6: Holiday Calendar
-  // ==========================================
-  const holRows = holidays.map(h => ({
-    'Holiday Name': h.name,
-    'Start Date': h.date,
-    'End Date': h.end_date || h.date,
-    'Category': h.description || 'Public Holiday',
-    'Full Day': h.is_full_day ? 'Yes' : 'Half Day',
-  }));
-  const wsHol = XLSX.utils.json_to_sheet(holRows);
-  XLSX.utils.book_append_sheet(wb, wsHol, 'Holidays');
-
-  // Output as binary XLSX buffer
-  const out = XLSX.write(wb, { bookType: 'xlsx', type: 'buffer' });
-  return new Uint8Array(out);
+  const out=XLSX.write(wb,{bookType:'xlsx',type:'array'});
+  return out instanceof Uint8Array ? out : new Uint8Array(out);
 }

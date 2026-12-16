@@ -9,6 +9,7 @@ import { hashRecoveryCode } from './src/server/auth/recovery.ts';
 import { handleAmbassadorRequest } from './src/server/routes/ambassadors.ts';
 import { handleCrmRequest } from './src/server/crm/router.ts';
 import { notificationApi } from './src/server/notifications/notification-core.ts';
+import { handleBootstrapRequest } from './src/worker/bootstrap.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -30,7 +31,7 @@ async function startServer() {
   // API Route Handler
   app.all('/api/*', async (req, res) => {
     try {
-      if ((req.path.startsWith('/api/ambassadors/') || req.path.startsWith('/api/crm/')) && ['POST','PUT','DELETE'].includes(req.method.toUpperCase())) {
+      if (['POST','PUT','PATCH','DELETE'].includes(req.method.toUpperCase())) {
         const origin = req.headers.origin;
         if (origin && origin !== `${req.protocol}://${req.get('host')}`) return res.status(403).json({ error: 'Invalid request origin.' });
       }
@@ -39,7 +40,9 @@ async function startServer() {
       const body = req.body || {};
       const ip = (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress || '127.0.0.1';
 
-      const result = await ((req.path.startsWith('/api/crm/') || req.path.startsWith('/api/ambassadors/crm/')) ? handleCrmRequest(
+      const result = await (req.path.startsWith('/api/bootstrap/')
+        ? handleBootstrapRequest(req.method, req.path, body, { DB: db, BOSS_BOOTSTRAP_SECRET: process.env.BOSS_BOOTSTRAP_SECRET })
+        : (req.path.startsWith('/api/crm/') || req.path.startsWith('/api/ambassadors/crm/')) ? handleCrmRequest(
         req.method,req.path.startsWith('/api/ambassadors/crm/')?req.path.replace('/api/ambassadors/crm/','/api/crm/'):req.path,body,
         {officeToken:(req.path.startsWith('/api/ambassadors/crm/')||req.path.startsWith('/api/crm/agent/'))?undefined:token,ambassadorToken:req.path.startsWith('/api/ambassadors/crm/')?req.cookies?.boss_ambassador_session:undefined,commissionToken:req.cookies?.boss_commission_session,query},db
       ) : req.path.startsWith('/api/ambassadors/notifications/') ? notificationApi(
@@ -53,7 +56,7 @@ async function startServer() {
         body,
         { token, ip },
         db
-      ));
+      )) as { status: number; data?: unknown; headers?: Record<string, string>; binary?: Uint8Array };
 
       const activeMethod = ['POST', 'PUT', 'DELETE'].includes(req.method.toUpperCase());
       if (activeMethod && token && result.status < 400 && !['/api/auth/login','/api/auth/logout','/api/auth/logout-all','/api/auth/recovery/reset'].includes(req.path)) {

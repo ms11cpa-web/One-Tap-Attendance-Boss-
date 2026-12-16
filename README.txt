@@ -1,3 +1,5 @@
+NOTE: This file describes an earlier, limited patch and is retained for historical reference only. For the current consolidated release, follow README.md and WORKFORCE_HARDENING_RELEASE.md.
+
 Boss Employees Section Blank Screen Fix
 
 Cause: EmployeesView.tsx used the <Trash2> icon but did not import Trash2 from lucide-react. This causes a ReferenceError when the employee table renders.

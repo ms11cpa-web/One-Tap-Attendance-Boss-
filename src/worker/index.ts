@@ -1,13 +1,14 @@
 import { handleApiRequest, getUserFromSession, REMEMBER_IDLE_MS, SHORT_SESSION_MS } from '../server/routes/api-handler.ts';
 import { hashRecoveryCode } from '../server/auth/recovery.ts';
-import { D1DatabaseLike } from '../server/db/types.ts';
+import type { D1DatabaseLike } from '../server/db/types.ts';
 import { handleBootstrapRequest } from './bootstrap.ts';
 import { handleAmbassadorRequest } from '../server/routes/ambassadors.ts';
 import { notificationApi, scheduledNotificationJobs, deliverPendingPush } from '../server/notifications/notification-core.ts';
 import type { PushSecrets } from '../server/notifications/web-push.ts';
 import { handleCrmRequest } from '../server/crm/router.ts';
 import { closePreviousOpenShifts } from '../server/utils/attendance-rollover.ts';
-import { getDhakaDateString, getDhakaTimeString } from '../server/utils/time.ts';
+import { getDhakaDateString } from '../server/utils/time.ts';
+import { deactivateExpiredEmployees, initializeActiveEmployeeBalances } from '../server/utils/workforce.ts';
 
 export interface Env extends PushSecrets {
   DB: D1DatabaseLike;
@@ -142,10 +143,13 @@ export default {
   },
   async scheduled(_event: unknown, env: Env, context: {waitUntil(promise:Promise<unknown>):void}):Promise<void> {
     context.waitUntil((async()=>{
-      // Existing hourly cron also handles Bangladesh midnight daily rollover.
-      if (getDhakaTimeString().startsWith('00:')) {
-        await closePreviousOpenShifts(env.DB, getDhakaDateString());
-      }
+      // These operations are idempotent and run on every hourly tick. This
+      // avoids missing the annual rollover if a midnight cron is delayed and
+      // revokes expired employee access promptly rather than waiting a day.
+      const today=getDhakaDateString();
+      await closePreviousOpenShifts(env.DB,today);
+      await deactivateExpiredEmployees(env.DB,today);
+      await initializeActiveEmployeeBalances(env.DB,today);
       await scheduledNotificationJobs(env.DB,Date.now());
       await deliverPendingPush(env.DB,env,80);
     })());

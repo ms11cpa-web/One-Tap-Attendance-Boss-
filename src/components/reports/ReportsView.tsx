@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import { apiRequest } from '../../api/client';
 import { useAuth } from '../../context/AuthContext';
 import { downloadExcelReport } from '../../api/client';
 import {
@@ -15,15 +16,18 @@ import {
 
 export const ReportsView: React.FC = () => {
   const { user } = useAuth();
-  const [startDate, setStartDate] = useState('2026-10-01');
-  const [endDate, setEndDate] = useState('2026-10-31');
+  const [startDate, setStartDate] = useState(() => {const t=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Dhaka',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());return `${t.slice(0,7)}-01`;});
+  const [endDate, setEndDate] = useState(() => new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Dhaka',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date()));
+  const [teams, setTeams] = useState<string[]>([]);
   const [team, setTeam] = useState('');
   const [downloading, setDownloading] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
-  const isAdminOrManager = user?.role !== 'employee';
+  const isAdminOrManager = Boolean(user && user.role !== 'employee');
+  useEffect(()=>{if(isAdminOrManager&&user){apiRequest<{employees:Array<{team:string}>}>('/api/employees').then(r=>setTeams([...new Set((r.employees||[]).map(e=>e.team).filter(Boolean))].sort((a,b)=>a.localeCompare(b)))).catch(console.error);}},[isAdminOrManager,user]);
 
   const handleDownload = async () => {
+    if(!startDate||!endDate||startDate>endDate){setStatusMsg({type:'error',message:'Choose a valid date range. The end date must not precede the start date.'});return;}
     setDownloading(true);
     setStatusMsg(null);
     try {
@@ -67,7 +71,7 @@ export const ReportsView: React.FC = () => {
           <div>
             <h2 className="text-base font-bold text-slate-900">Custom Attendance Workbook (.xlsx)</h2>
             <p className="text-xs text-slate-500">
-              Includes 6 sheets: Daily Attendance, Monthly Summary, Leave Applications, Remote Work, Corrections, and Holidays.
+              Includes daily attendance, scheduled-workday absence summary, leave requests, employee leave balances and transaction ledger, remote work, corrections and holidays.
             </p>
           </div>
         </div>
@@ -103,10 +107,7 @@ export const ReportsView: React.FC = () => {
                 className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 focus:outline-none focus:border-teal-500"
               >
                 <option value="">All Departments</option>
-                <option value="Software Engineering">Software Engineering</option>
-                <option value="Product & Design">Product & Design</option>
-                <option value="Human Resources">Human Resources</option>
-                <option value="Executive Leadership">Executive Leadership</option>
+                {teams.map(teamName=><option key={teamName} value={teamName}>{teamName}</option>)}
               </select>
             </div>
           )}

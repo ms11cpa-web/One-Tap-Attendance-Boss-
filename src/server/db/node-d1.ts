@@ -1,8 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import initSqlJs, { Database, Statement } from 'sql.js';
-import { D1DatabaseLike, D1PreparedStatementLike, D1Result } from './types.ts';
+import initSqlJs from 'sql.js';
+import type { Database, Statement } from 'sql.js';
+import type { D1DatabaseLike, D1PreparedStatementLike, D1Result } from './types.ts';
 import { hashPassword } from '../auth/crypto.ts';
+import { getDhakaDateString } from '../utils/time.ts';
 
 class SqlJsPreparedStatement implements D1PreparedStatementLike {
   private query: string;
@@ -89,17 +91,23 @@ export class NodeD1Database implements D1DatabaseLike {
     this.filePath = filePath;
   }
 
+  saveToFile(): void {
+    if (this.saveTimeout) clearTimeout(this.saveTimeout);
+    this.saveTimeout = null;
+    try {
+      const data = this.db.export();
+      const buffer = Buffer.from(data);
+      fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
+      fs.writeFileSync(this.filePath, buffer);
+    } catch (e) {
+      console.error('Failed to persist database to disk:', e);
+      throw e;
+    }
+  }
+
   private scheduleSave() {
     if (this.saveTimeout) clearTimeout(this.saveTimeout);
-    this.saveTimeout = setTimeout(() => {
-      try {
-        const data = this.db.export();
-        const buffer = Buffer.from(data);
-        fs.writeFileSync(this.filePath, buffer);
-      } catch (e) {
-        console.error('Failed to persist database to disk:', e);
-      }
-    }, 200);
+    this.saveTimeout = setTimeout(() => { try { this.saveToFile(); } catch { /* error already logged by saveToFile */ } }, 200);
   }
 
   prepare(query: string): D1PreparedStatementLike {
@@ -130,6 +138,24 @@ export class NodeD1Database implements D1DatabaseLike {
 }
 
 let dbInstance: NodeD1Database | null = null;
+
+function applyLocalMigration(db: Database, migrationPath: string): void {
+  if (!fs.existsSync(migrationPath)) throw new Error(`Required local migration is missing: ${migrationPath}`);
+  db.run('BEGIN TRANSACTION');
+  try {
+    db.exec(fs.readFileSync(migrationPath, 'utf8'));
+    db.run('COMMIT');
+  } catch (error) {
+    try { db.run('ROLLBACK'); } catch { /* preserve the original migration error */ }
+    throw error;
+  }
+}
+
+function hasLocalMigrationMarker(db: Database, tableName: string): boolean {
+  // Marker names are fixed by this source file, never supplied by a request.
+  const result = db.exec(`SELECT id FROM ${tableName} WHERE id=1`);
+  return Boolean(result[0]?.values.length);
+}
 
 export async function getOrCreateNodeD1Database(): Promise<NodeD1Database> {
   if (dbInstance) return dbInstance;
@@ -224,6 +250,28 @@ export async function getOrCreateNodeD1Database(): Promise<NodeD1Database> {
     if (fs.existsSync(file)) db.exec(fs.readFileSync(file, 'utf8'));
   }
 
+  // Additive workforce and CRM upgrades. Each migration is applied in a
+  // transaction and records a completion marker only after every statement
+  // succeeds, so a failed local startup cannot leave a half-applied schema.
+  const additiveMigrations: Array<[string,string]> = [
+    ['workforce_integrity_migration_marker','0010_workforce_integrity.sql'],
+    ['crm_shared_family_contacts_migration_marker','0011_crm_shared_family_contacts.sql'],
+    ['crm_stage_migration_marker','0012_crm_pipeline_stages.sql'],
+    ['crm_consent_migration_marker','0013_crm_consent_evidence.sql'],
+    ['leave_calculation_snapshot_marker','0014_leave_calculation_snapshot.sql'],
+    ['overtime_approval_migration_marker','0015_overtime_approval.sql'],
+    ['legacy_leave_reconciliation_marker','0016_legacy_leave_reconciliation.sql'],
+    ['standard_leave_categories_migration_marker','0017_standardize_default_leave_categories.sql'],
+    ['leave_remote_conflicts_migration_marker','0018_leave_remote_conflicts.sql'],
+    ['persistent_employee_leave_entitlements_migration_marker','0019_persistent_employee_leave_entitlements.sql'],
+    ['half_day_leave_attendance_migration_marker','0020_half_day_leave_attendance.sql'],
+  ];
+  for (const [marker,file] of additiveMigrations) {
+    const markerTable=db.exec(`SELECT name FROM sqlite_master WHERE type='table' AND name='${marker}'`);
+    if(!markerTable[0]?.values.length) applyLocalMigration(db,path.resolve('migrations',file));
+    else if(!hasLocalMigrationMarker(db,marker)) throw new Error(`Local migration marker ${marker} is incomplete.`);
+  }
+
   // Seed default data if users table is empty
   await seedInitialData(nodeDb);
 
@@ -258,19 +306,19 @@ async function seedInitialData(db: D1DatabaseLike) {
   // 2. Leave Categories
   const leaveCategories = [
     { id: 'cat_casual', name: 'Casual Leave', days: 10, paid: 1, color: '#0d9488' },
-    { id: 'cat_sick', name: 'Sick Leave', days: 14, paid: 1, color: '#2563eb' },
-    { id: 'cat_annual', name: 'Annual Leave', days: 15, paid: 1, color: '#7c3aed' },
+    { id: 'cat_sick', name: 'Sick Leave', days: 10, paid: 1, color: '#7c3aed' },
+    { id: 'cat_annual', name: 'Annual Leave', days: 14, paid: 1, color: '#2563eb' },
     { id: 'cat_emergency', name: 'Emergency Leave', days: 5, paid: 1, color: '#ea580c' },
-    { id: 'cat_unpaid', name: 'Unpaid Leave', days: 30, paid: 0, color: '#64748b' },
+    { id: 'cat_unpaid', name: 'Unpaid Leave', days: 0, paid: 0, color: '#64748b' },
   ];
 
   for (const cat of leaveCategories) {
     await db
       .prepare(
-        `INSERT OR IGNORE INTO leave_categories (id, name, default_days_per_year, paid, color)
-         VALUES (?, ?, ?, ?, ?)`
+        `INSERT OR IGNORE INTO leave_categories (id, name, default_days_per_year, paid, color, requires_balance)
+         VALUES (?, ?, ?, ?, ?, ?)`
       )
-      .bind(cat.id, cat.name, cat.days, cat.paid, cat.color)
+      .bind(cat.id, cat.name, cat.days, cat.paid, cat.color, cat.paid ? 1 : 0)
       .run();
   }
 
@@ -345,7 +393,7 @@ async function seedInitialData(db: D1DatabaseLike) {
     },
   ];
 
-  const currentYear = new Date().getFullYear();
+  const currentYear = Number(getDhakaDateString().slice(0, 4));
 
   for (const u of users) {
     await db
@@ -380,6 +428,10 @@ async function seedInitialData(db: D1DatabaseLike) {
         )
         .bind(`bal_${u.id}_${cat.id}_${currentYear}`, u.id, cat.id, currentYear, cat.days)
         .run();
+      await db.prepare(`INSERT OR IGNORE INTO leave_transactions
+        (id,user_id,category_id,year,transaction_type,days_delta,reference_id,reason,created_by,created_at)
+        VALUES(?,?,?,?, 'allocation', ?, ?, 'Initial demo entitlement', 'system', ?)`)
+        .bind(`ltx_seed_${u.id}_${cat.id}_${currentYear}`,u.id,cat.id,currentYear,cat.days,`seed:${currentYear}`,Date.now()).run();
     }
   }
 

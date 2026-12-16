@@ -45,10 +45,9 @@ test('all leave, remote and correction tabs and action callbacks remain intact',
   assert.match(app, /currentTab === 'remote'/);
 });
 
-test('no database, worker or API behavior is changed by this package', () => {
-  const files = ['src/components/layout/Sidebar.tsx', 'src/components/layout/MobileNav.tsx'];
-  for (const name of files) {
-    const body = source(name);
-    assert.doesNotMatch(body, /\b(?:DB\.prepare|apiRequest|fetch\()\b/);
-  }
+test('sidebar displays the employee-specific attendance policy without direct database access', () => {
+  assert.match(sidebar, /apiRequest.*\/api\/attendance\/policy/);
+  assert.match(sidebar, /workplacePolicy/);
+  assert.doesNotMatch(sidebar, /\bDB\.prepare/);
+  assert.doesNotMatch(mobile, /\bDB\.prepare/);
 });

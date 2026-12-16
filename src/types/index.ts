@@ -12,6 +12,7 @@ export interface User {
   manager_id: string | null;
   status: 'active' | 'inactive';
   joining_date: string;
+  employment_end_date?: string | null;
   created_at?: number;
 }
 
@@ -31,6 +32,11 @@ export interface OfficeSettings {
   timezone: string;
   overtime_policy: string;
   half_day_hours: number;
+  exclude_weekly_holidays_from_leave?: number;
+  exclude_public_holidays_from_leave?: number;
+  carry_forward_enabled?: number;
+  carry_forward_limit?: number;
+  prorate_new_joiners?: number;
 }
 
 export interface AttendanceRecord {
@@ -68,7 +74,9 @@ export interface LeaveCategory {
   id: string;
   name: string;
   default_days_per_year: number;
+  annual_entitlement_days?: number;
   paid: number;
+  requires_balance?: number;
   color: string;
 }
 
@@ -82,6 +90,8 @@ export interface LeaveBalance {
   pending_days: number;
   name: string;
   color: string;
+  requires_balance?: number;
+  default_days_per_year?: number;
 }
 
 export interface LeaveRequest {
@@ -98,6 +108,10 @@ export interface LeaveRequest {
   is_half_day: number;
   half_day_type?: 'first_half' | 'second_half' | null;
   days_count: number;
+  days_by_year?: string;
+  calculation_snapshot?: string;
+  source?: string;
+  created_by?: string;
   reason?: string;
   status: 'pending' | 'approved' | 'rejected' | 'cancelled';
   approved_by?: string;
@@ -121,6 +135,25 @@ export interface RemoteRequest {
   created_at: number;
 }
 
+
+export interface OvertimeRequest {
+  id:string;
+  user_id:string;
+  employee_id:string;
+  employee_name:string;
+  team:string;
+  attendance_record_id:string;
+  attendance_date:string;
+  requested_minutes:number;
+  approved_minutes:number;
+  reason:string;
+  status:'pending'|'approved'|'rejected'|'cancelled';
+  reviewed_by?:string|null;
+  action_reason?:string|null;
+  submitted_at:number;
+  reviewed_at?:number|null;
+}
+
 export interface AttendanceCorrection {
   id: string;
   user_id: string;
@@ -137,6 +170,8 @@ export interface AttendanceCorrection {
   status: 'pending' | 'approved' | 'rejected';
   approved_by?: string;
   action_timestamp?: number;
+  action_reason?: string;
+  action_token?: string;
   created_at: number;
 }
 
